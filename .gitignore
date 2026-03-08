@@ -1,0 +1,10 @@
+.nfs*
+*.tmp
+*.png
+__pycache__/
+*.pyc
+*.sh
+bl[aeiou].py
+*.log
+tmp*
+.*

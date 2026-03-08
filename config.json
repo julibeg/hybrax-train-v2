@@ -1,0 +1,69 @@
+{
+    "paths": {
+        "parsed_data_path": "processed-v1.h5",
+        "augmented_data_path": "augmented-data/200-traces_100-points_0.5-trunc_full_0.3-minlen_mult-noise_clip/data.h5",
+        "save_ckpt_dir": "checkpoints/lstm-16-16-16-run-002"
+    },
+    "training": {
+        "epochs": 2,
+        "num_cpus": 1,
+        "save_every": 10,
+        "batch_size": 64,
+        "learning_rate": 5e-4,
+        "weight_decay": 0.0,
+        "grad_norm_clip": 1000.0,
+        "seed": 0,
+        "scale_inputs": "mean_only",
+        "train_initial_states": true,
+        "smooth_prediction_points": 100,
+        "dfx_max_steps": 100000
+    },
+    "metadata": {
+        "state_var_names": [
+            "S",
+            "X",
+            "P"
+        ],
+        "control_names": [
+            "D",
+            "Cf_norm",
+            "T"
+        ],
+        "ode_param_names": [
+            "qs",
+            "ratio_growth",
+            "ratio_product",
+            "ratio_maintenance"
+        ]
+    },
+    "runtime": {
+        "cuda_visible_devices": "",
+        "jax_cache_dir": "~/tmp/jax_cache",
+        "enable_f64": false
+    },
+    "custom": {
+        "model_type": "LSTM",
+        "hidden_sizes": [
+            16,
+            16,
+            16
+        ],
+        "ratios_softmax_temp": 3.0,
+        "Y_XS": 0.627,
+        "Y_PS": 0.652,
+        "g_cf_per_exp": [
+            359.6726325328567,
+            359.6726325328567,
+            359.6726325328567,
+            359.6726325328567,
+            369.67705797087456,
+            369.67705797087456,
+            369.67705797087456,
+            369.67705797087456,
+            361.3202927687222,
+            361.3202927687222,
+            361.3202927687222,
+            361.3202927687222
+        ]
+    }
+}
