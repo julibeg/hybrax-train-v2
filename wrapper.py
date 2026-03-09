@@ -23,7 +23,7 @@ class HybridWrapper(eqx.Module):
     preprocessor: PreProcessor
     postprocessor: PostProcessor
     rhs: RHS
-    all_ctrl_interps: du.AllCtrlLinInterp
+    all_ctrl_interps: du.AllCtrlLinearInterp
     per_process_args: PerProcessArgs
     train_initial_states: bool = eqx.field(static=True)
 
@@ -34,7 +34,7 @@ class HybridWrapper(eqx.Module):
         model: Model,
         postprocessor: PostProcessor,
         ode_rhs: RHS,
-        all_ctrl_interps: du.AllCtrlLinInterp,
+        all_ctrl_interps: du.AllCtrlLinearInterp,
         per_process_args: PerProcessArgs,
         train_initial_states: bool,
     ):
@@ -87,8 +87,8 @@ class HybridWrapper(eqx.Module):
         y0 = (jnp.asarray(y0), initial_model_state)
 
         # select the controls and other args for this process
-        controls = self.all_ctrl_interps.get_interp(exp_index)
-        step_ts = self.all_ctrl_interps.get_step_ts(exp_index)
+        controls = self.all_ctrl_interps.get_controls(exp_index)
+        jump_ts = self.all_ctrl_interps.get_jump_ts(exp_index)
         args = self.per_process_args[exp_index]
 
         solution = dfx.diffeqsolve(
@@ -101,7 +101,7 @@ class HybridWrapper(eqx.Module):
             args=(controls, args),
             stepsize_controller=dfx.ClipStepSizeController(
                 dfx.PIDController(rtol=1e-3, atol=1e-6),
-                step_ts=step_ts,
+                jump_ts=jump_ts,
             ),
             saveat=(
                 dfx.SaveAt(
@@ -125,7 +125,7 @@ class HybridWrapper(eqx.Module):
         self,
         t: float,
         y: tuple[Float[Array, " state_vars_size"], PyTree],
-        args: tuple[dfx.LinearInterpolation, Array],
+        args: tuple[du.CtrlLinearInterp, Array],
         save: bool = False,
         save_state_vars_only: bool = False,
     ):

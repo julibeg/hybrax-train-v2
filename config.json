@@ -1,12 +1,13 @@
 {
     "paths": {
         "parsed_data_path": "processed-v1.h5",
+        "ctrl_splines_path": "processed-v1.h5",
         "augmented_data_path": "augmented-data/200-traces_100-points_0.5-trunc_full_0.3-minlen_mult-noise_clip/data.h5",
         "save_ckpt_dir": "checkpoints/lstm-16-16-16-run-002"
     },
     "training": {
-        "epochs": 2,
-        "num_cpus": 1,
+        "epochs": 10,
+        "num_cpus": 12,
         "save_every": 10,
         "batch_size": 64,
         "learning_rate": 5e-4,
@@ -51,19 +52,19 @@
         "ratios_softmax_temp": 3.0,
         "Y_XS": 0.627,
         "Y_PS": 0.652,
-        "g_cf_per_exp": [
-            359.6726325328567,
-            359.6726325328567,
-            359.6726325328567,
-            359.6726325328567,
-            369.67705797087456,
-            369.67705797087456,
-            369.67705797087456,
-            369.67705797087456,
-            361.3202927687222,
-            361.3202927687222,
-            361.3202927687222,
-            361.3202927687222
-        ]
+        "g_cf_per_exp": {
+            "exp_process_DoE1_R1": 359.6726325328567,
+            "exp_process_DoE1_R2": 359.6726325328567,
+            "exp_process_DoE1_R3": 359.6726325328567,
+            "exp_process_DoE1_R4": 359.6726325328567,
+            "exp_process_DoE2_R1": 369.67705797087456,
+            "exp_process_DoE2_R2": 369.67705797087456,
+            "exp_process_DoE2_R3": 369.67705797087456,
+            "exp_process_DoE2_R4": 369.67705797087456,
+            "exp_process_DoE3_R1": 361.3202927687222,
+            "exp_process_DoE3_R2": 361.3202927687222,
+            "exp_process_DoE3_R3": 361.3202927687222,
+            "exp_process_DoE3_R4": 361.3202927687222
+        }
     }
 }

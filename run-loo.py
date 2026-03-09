@@ -67,10 +67,26 @@ def _run_fold(fold_payload: dict) -> dict:
 
     key, model_key = jax.random.split(key)
 
-    parsed_data = parse_data.ParsedData.from_hdf5(config.paths.parsed_data_path)
-    control_splines = parsed_data.linear_controls
-    experiment_names = control_splines.experiment_names
-    offline_df = parsed_data.offline
+    control_splines = parse_data.load_ctrl_linear_interps_from_hdf5(
+        config.paths.ctrl_splines_path, g_cf_per_exp=config.custom["g_cf_per_exp"]
+    )
+    experiment_names = list(control_splines.experiment_names)
+    offline_df = parse_data.extract_raw_df(
+        config.paths.ctrl_splines_path,
+        experiment_names,
+        ("G", "X", "P"),
+        ("S", "X", "P"),
+    )
+    online_df = parse_data.extract_raw_df(
+        config.paths.ctrl_splines_path,
+        experiment_names,
+        ("T",),
+    )
+    parsed_data = parse_data.ParsedData(
+        offline=offline_df,
+        online=online_df,
+        processes=experiment_names,
+    )
 
     model = custom.Model(config=config, parsed_data=parsed_data, key=model_key)
     preprocessor = custom.PreProcessor(config=config, parsed_data=parsed_data)
@@ -149,9 +165,10 @@ def main() -> None:
 
     config = load_config(args.config_path)
 
-    parsed_data = parse_data.ParsedData.from_hdf5(config.paths.parsed_data_path)
-
-    experiment_names = parsed_data.processes
+    ctrl_splines = parse_data.load_ctrl_linear_interps_from_hdf5(
+        config.paths.ctrl_splines_path, g_cf_per_exp=config.custom["g_cf_per_exp"]
+    )
+    experiment_names = list(ctrl_splines.experiment_names)
     num_folds = len(experiment_names)
 
     num_workers = config.training.num_cpus

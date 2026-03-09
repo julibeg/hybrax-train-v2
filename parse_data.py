@@ -1,10 +1,10 @@
 import argparse
+import logging
 import sys
+from collections import namedtuple
 from typing import Sequence
 
-import jax
 import jax.numpy as jnp
-
 from etils import epath
 import h5py
 import matplotlib.pyplot as plt
@@ -34,7 +34,6 @@ class ParsedData:
     _metadata: pd.DataFrame | None = None
     _online: pd.DataFrame | None = None
     _offline: pd.DataFrame | None = None
-    _linear_controls: du.AllCtrlLinInterp | None = None
     _splines: dict[str, dict[str, si.BSpline]] | None = None
     hdf5_path: epath.Path | None = None
     components_in_file: set[str] | None = None
@@ -46,7 +45,6 @@ class ParsedData:
         metadata: pd.DataFrame | None = None,
         online: pd.DataFrame | None = None,
         offline: pd.DataFrame | None = None,
-        linear_controls: du.AllCtrlLinInterp | None = None,
         splines: dict[str, dict[str, si.BSpline]] | None = None,
         hdf5_path: epath.Path | None = None,
         components_in_file: set[str] | None = None,
@@ -55,7 +53,6 @@ class ParsedData:
         self._metadata = metadata
         self._online = online
         self._offline = offline
-        self._linear_controls = linear_controls
         self._splines = splines
         self.hdf5_path = hdf5_path
         self.components_in_file = components_in_file
@@ -68,7 +65,6 @@ class ParsedData:
         online_path: str | epath.Path,
         offline_path: str | epath.Path,
         metadata_path: str | epath.Path,
-        compute_linear_controls: bool = True,
         compute_splines: bool = True,
         n_linear_points: int = N_INTERMEDIATE_POINTS,
     ) -> "ParsedData":
@@ -88,14 +84,6 @@ class ParsedData:
         assert set(processes) == set(offline["process"].unique())
         assert set(processes) == set(metadata.index)
 
-        linear_controls = None
-        if compute_linear_controls:
-            linear_controls = build_linear_controls_from_online(
-                online=online,
-                metadata=metadata,
-                n_points=n_linear_points,
-            )
-
         splines = None
         if compute_splines:
             splines = cls._fit_offline_splines(offline)
@@ -104,7 +92,6 @@ class ParsedData:
             metadata=metadata,
             online=online,
             offline=offline,
-            linear_controls=linear_controls,
             splines=splines,
             processes=processes,
         )
@@ -167,10 +154,6 @@ class ParsedData:
 
         # append non-DataFrame components and the components attribute using h5py
         with h5py.File(str(path), "a") as handle:
-            if to_write("linear_controls"):
-                grp = handle.create_group("linear_controls")
-                self._write_linear_controls(grp, self._linear_controls)
-
             if to_write("splines"):
                 grp = handle.create_group("splines")
                 self._write_splines(grp, self._splines)
@@ -195,12 +178,6 @@ class ParsedData:
         if self._offline is None:
             self._offline = self._load_dataframe("offline")
         return self._offline
-
-    @property
-    def linear_controls(self) -> du.AllCtrlLinInterp | None:
-        if self._linear_controls is None:
-            self._linear_controls = self._load_linear_controls()
-        return self._linear_controls
 
     @property
     def splines(self) -> dict[str, dict[str, si.BSpline]] | None:
@@ -231,33 +208,6 @@ class ParsedData:
                 return None
             return store.get(key)
 
-    def _load_linear_controls(self) -> du.AllCtrlLinInterp | None:
-        if not self._can_load("linear_controls"):
-            return None
-        with h5py.File(str(self.hdf5_path), "r") as handle:
-            if "linear_controls" not in handle:
-                return None
-            grp = handle["linear_controls"]
-            experiment_names = self._read_string_vector(grp["experiment_names"])
-            variable_names = self._read_string_vector(grp["variable_names"])
-            interps = []
-            for name in experiment_names:
-                sub = grp[name]
-                ts = jnp.asarray(sub["ts"][:])
-                ys = jnp.asarray(sub["ys"][:])
-                step_ts = jnp.asarray(sub["step_ts"][:]) if "step_ts" in sub else None
-                interps.append(
-                    du.CtrlLinInterp(
-                        ts=ts,
-                        ys=ys,
-                        variable_names=variable_names,
-                        step_ts=step_ts,
-                    )
-                )
-        return du.AllCtrlLinInterp(
-            all_ctrl_interps=interps, experiment_names=experiment_names
-        )
-
     def _load_splines(self) -> dict[str, dict[str, si.BSpline]] | None:
         if not self._can_load("splines"):
             return None
@@ -287,20 +237,6 @@ class ParsedData:
         ParsedData._write_vector(group, "columns", frame.columns.to_numpy())
         ParsedData._write_vector(group, "index", frame.index.to_numpy())
         group.create_dataset("values", data=frame.to_numpy())
-
-    @staticmethod
-    def _write_linear_controls(
-        group: h5py.Group, controls: du.AllCtrlLinInterp
-    ) -> None:
-        ParsedData._write_vector(group, "experiment_names", controls.experiment_names)
-        ParsedData._write_vector(group, "variable_names", controls.variable_names)
-        for i, name in enumerate(controls.experiment_names):
-            sub = group.create_group(name)
-            sub.create_dataset("ts", data=np.asarray(controls._ts[i]))
-            sub.create_dataset("ys", data=np.asarray(controls._ys[i]))
-            step_ts = controls.get_step_ts(i)
-            if step_ts is not None:
-                sub.create_dataset("step_ts", data=np.asarray(step_ts))
 
     @staticmethod
     def _write_splines(
@@ -343,166 +279,316 @@ class ParsedData:
         return data
 
 
-def interpolate_process(
-    df: pd.DataFrame, G_CF: float, n_points: int
-) -> tuple[np.ndarray, np.ndarray]:
+def extract_raw_df(
+    path: epath.Path | str,
+    exp_names: list[str],
+    h5_var_names: tuple[str, ...],
+    col_names: tuple[str, ...] | None = None,
+) -> pd.DataFrame:
     """
-    Build control traces (D, Cf_norm, T) for a single process from raw online data.
+    Read raw measurements from processed-v1.h5 into a wide DataFrame.
 
-    Returns `ts` and `vals` where `vals.shape == (3, ts.size)`.
+    Reads ``experiments/{exp_name}/raw/{h5_name}/{time,value}`` for each variable,
+    outer-joins the per-variable time grids on ``t``, and adds a ``process`` column.
     """
-    df = df.sort_values("t")
-    all_ts = df["t"].to_numpy()
-    Vs = df["V"].to_numpy()
+    if col_names is None:
+        col_names = h5_var_names
+    with h5py.File(str(path), 'r') as h5:
+        exps_grp = h5['experiments']
+        dfs = []
+        for exp_name in exp_names:
+            var_dfs = []
+            for h5_name, col_name in zip(h5_var_names, col_names):
+                t = exps_grp[exp_name]['raw'][h5_name]['time'][()].astype(np.float64)
+                v = exps_grp[exp_name]['raw'][h5_name]['value'][()].astype(np.float64)
+                var_dfs.append(pd.DataFrame({'t': t, col_name: v}))
+            merged = var_dfs[0]
+            for df in var_dfs[1:]:
+                merged = merged.merge(df, on='t', how='outer')
+            merged = merged.sort_values('t')
+            merged['process'] = exp_name
+            dfs.append(merged)
+    return pd.concat(dfs, ignore_index=True)
 
-    # get time grid for linear interpolation later; this has to include all the points
-    # of volume jumps (due to sampling)
-    V_step_ts = du.get_step_ts(all_ts, Vs)
-    # add uniform time points to fill up to `n_points` (NOTE: we could do something
-    # smarter here to find the optimal distribution of points, e.g. RDP)
-    interp_ts = np.linspace(all_ts[0], all_ts[-1], n_points - len(V_step_ts))
-    interp_ts = np.sort(np.concatenate([interp_ts, V_step_ts]))
 
-    assert len(interp_ts) == n_points
-
-    # we use splines to smooth CF, BF, and T (notably not V because of discontinuities
-    # due to sampling; also, V doesn't need smoothing and we can interpolate it
-    # linearly)
-    CF, BF, T = (
-        si.UnivariateSpline(all_ts, df[var], **SPLINE_KWARGS[var])
-        for var in ("CF", "BF", "T")
+def load_state_splines_from_hdf5(
+    path: epath.Path | str,
+    state_var_names: tuple[str, ...],
+) -> du.StateSplineStore:
+    """Load StateSplineStore from processed-v1.h5 format."""
+    with h5py.File(str(path), 'r') as h5:
+        exps_grp = h5['experiments']
+        exp_names = sorted(exps_grp.keys())
+        experiments = []
+        for exp_name in exp_names:
+            var_grp_exp = exps_grp[exp_name]['interpolation']
+            exp_traces = []
+            for var in state_var_names:
+                var_grp = var_grp_exp[var]
+                k = int(var_grp.attrs['k'])
+                segs = [
+                    (
+                        var_grp[s]['knots'][()].astype(np.float64),
+                        var_grp[s]['coeffs'][()].astype(np.float64),
+                        k,
+                    )
+                    for s in sorted(var_grp.keys())
+                ]
+                exp_traces.append(segs)
+            experiments.append(exp_traces)
+    return du.StateSplineStore(
+        experiments=experiments,
+        variable_names=state_var_names,
+        experiment_names=tuple(exp_names),
     )
-    # get derivatives for D and Cf_norm below
-    cf = CF.derivative()
-    bf = BF.derivative()
-
-    # linearly interpolate V (we don't need to worry about losing fidelity at jumps
-    # since jump times are included in `interp_ts`)
-    V = np.interp(interp_ts, all_ts, Vs)
-
-    # interpolate values for the controls (D, Cf_norm, and T)
-    T = T(interp_ts)
-    D = (cf(interp_ts) + bf(interp_ts)) / V
-    Cf_norm = cf(interp_ts) * G_CF / V
-
-    vals = np.stack([D, Cf_norm, T], axis=1)
-    return pd.DataFrame(vals, index=interp_ts, columns=["D", "Cf_norm", "T"]), V_step_ts
 
 
-def build_linear_controls_from_online(
-    online: pd.DataFrame, metadata: pd.DataFrame, n_points: int = N_INTERMEDIATE_POINTS
-) -> du.AllCtrlLinInterp:
+def load_ctrl_bsplines_from_hdf5(
+    path: epath.Path | str,
+    g_cf_per_exp: dict[str, float],
+    ctrl_var_names: tuple[str, ...] = ('BF', 'CF', 'T', 'V'),
+) -> du.AllCtrlBSpline:
+    """Load AllCtrlBSpline from processed-v1.h5 format."""
+    with h5py.File(str(path), 'r') as h5:
+        exps_grp = h5['experiments']
+        exp_names = sorted(exps_grp.keys())
+        experiments = []
+        ref_jumps = []
+        for exp_name in exp_names:
+            exp_grp = exps_grp[exp_name]
+            v_jumps = exp_grp['detected_jumps']['V']['time'][()].astype(np.float64).tolist()
+            exp_traces = []
+            for var in ctrl_var_names:
+                var_grp = exp_grp['interpolation'][var]
+                k = int(var_grp.attrs['k'])
+                segs = [
+                    (
+                        var_grp[s]['knots'][()].astype(np.float64),
+                        var_grp[s]['coeffs'][()].astype(np.float64),
+                        k,
+                    )
+                    for s in sorted(var_grp.keys())
+                ]
+                exp_traces.append(segs)
+            experiments.append(exp_traces)
+            ref_jumps.append([v_jumps] * len(ctrl_var_names))
+    g_cf_arr = np.array([g_cf_per_exp[n] for n in exp_names])
+    return du.AllCtrlBSpline(
+        experiments=experiments,
+        g_cf_per_exp=g_cf_arr,
+        reference_jumps=ref_jumps,
+        variable_names=ctrl_var_names,
+        experiment_names=tuple(exp_names),
+    )
+
+
+_SegInfo = namedtuple("_SegInfo", ["spl", "spl_d", "t_lo", "t_hi"])
+
+
+def _pick_segment(segments, t, side):
+    """Select the active segment at time t.
+
+    side='left'  → segment whose domain ends at or after t and starts strictly
+                   before t (i.e., t is in its interior or right endpoint).
+                   Falls back to the first segment when t == domain start.
+    side='right' → segment whose domain starts at or before t and ends strictly
+                   after t (i.e., t is in its interior or left endpoint).
+                   Falls back to the last segment when t == domain end.
+
+    At a jump boundary shared by two segments [lo, j] and [j, hi]:
+      side='left'  → [lo, j]  (t_lo=lo < j, so only this segment qualifies)
+      side='right' → [j, hi]  (t_hi=hi > j, so only this segment qualifies)
     """
-    Construct per-process `LinearControls` from `online.csv` (+ `constants.csv`).
+    if side == "left":
+        candidates = [s for s in segments if s.t_lo < t]
+        if not candidates:
+            # t == domain start: use the first segment
+            return min(segments, key=lambda s: s.t_lo)
+        return max(candidates, key=lambda s: s.t_lo)
+    else:
+        candidates = [s for s in segments if s.t_hi > t]
+        if not candidates:
+            # t == domain end: use the last segment
+            return max(segments, key=lambda s: s.t_hi)
+        return min(candidates, key=lambda s: s.t_hi)
 
-    Also attempts to aggregate into a single `AllLinearControls` when all processes
-    share the same time grid.
+
+def _eval_derived_controls(t, trace_segments, g_cf, side="left"):
+    """Evaluate [D, Cf_norm, T] at time t using scipy BSplines.
+
+    trace_segments: dict mapping trace name → list of _SegInfo
+    side: 'left' or 'right' — controls which segment is used at jump boundaries
     """
-    exp_names = []
-    all_ctrl_interps = []
+    BF = _pick_segment(trace_segments["BF"], t, side)
+    CF = _pick_segment(trace_segments["CF"], t, side)
+    T = _pick_segment(trace_segments["T"], t, side)
+    V = _pick_segment(trace_segments["V"], t, side)
 
-    for proc, df in online.groupby("process"):
-        G_CF = float(metadata.loc[proc, "G_CF"])
-        interp_df, V_step_ts = interpolate_process(df, G_CF, n_points)
-        # TODO: what if there are no step_ts?
-        exp_names.append(proc)
-        all_ctrl_interps.append(
-            du.CtrlLinInterp(
-                ts=jnp.asarray(interp_df.index),
-                ys=jnp.asarray(interp_df.values),
-                step_ts=jnp.asarray(V_step_ts),
-                variable_names=interp_df.columns,
+    BF_d = float(BF.spl_d(t))
+    CF_d = float(CF.spl_d(t))
+    T_val = float(T.spl(t))
+    V_val = float(V.spl(t))
+
+    D = (CF_d + BF_d) / V_val
+    Cf_norm = CF_d * g_cf / V_val
+    return np.array([D, Cf_norm, T_val], dtype=np.float64)
+
+
+def _build_ctrl_grid(trace_segments, g_cf, atol=1e-3, max_depth=12):
+    """Build an adaptive evaluation grid for one experiment.
+
+    Returns (ts_np, ys_np, jump_times) where ts_np/ys_np are numpy arrays
+    with duplicate entries at each jump time for left-continuous discontinuities.
+
+    Grid density is determined by ``atol``: intervals are refined until the
+    piecewise-linear interpolation error in [D, Cf_norm, T] is below ``atol``
+    per component, up to ``2**max_depth`` intervals per segment.
+    """
+    # Derive jump times from the union of all multi-segment trace boundaries.
+    all_jump_times = set()
+    for segs in trace_segments.values():
+        if len(segs) > 1:
+            for seg in segs[:-1]:
+                all_jump_times.add(seg.t_hi)
+    jump_times = sorted(all_jump_times)
+
+    t_start = min(segs[0].t_lo for segs in trace_segments.values())
+    t_end = max(segs[-1].t_hi for segs in trace_segments.values())
+    boundaries = [t_start, *jump_times, t_end]
+
+    grid_ts: list[float] = []
+    grid_ys: list[np.ndarray] = []
+    for i in range(len(boundaries) - 1):
+        seg_start, seg_end = boundaries[i], boundaries[i + 1]
+
+        seg_ts, seg_ys = du.adaptive_grid(
+            lambda t: _eval_derived_controls(t, trace_segments, g_cf, side="left"),
+            seg_start,
+            seg_end,
+            atol=atol,
+            max_depth=max_depth,
+        )
+
+        # adaptive_grid always includes both endpoints.  For segments after a
+        # jump, seg_ts[0] == prior t_jump (already in grid as post-jump entry)
+        # so we skip it to keep exactly two entries at each jump time.
+        start_idx = 1 if i > 0 else 0
+        grid_ts.extend(seg_ts[start_idx:].tolist())
+        grid_ys.extend(seg_ys[start_idx:].tolist())
+
+        if i < len(boundaries) - 2:
+            t_jump = boundaries[i + 1]
+            # seg_ts[-1] == t_jump, already added above as the pre-jump entry
+            # (side="left").  Append the post-jump duplicate (side="right").
+            grid_ts.append(t_jump)
+            grid_ys.append(
+                _eval_derived_controls(t_jump, trace_segments, g_cf, side="right")
             )
-        )
 
-    return du.AllCtrlLinInterp(
-        all_ctrl_interps=all_ctrl_interps,
-        experiment_names=exp_names,
-    )
+    return np.array(grid_ts), np.array(grid_ys), jump_times
 
 
-def plot_interpolated_controls(data: ParsedData, path: epath.Path):
-    procs = list(data.online["process"].unique())
-    variables = data.linear_controls.variable_names
-    n_processes = len(procs)
-    n_cols = len(variables) + 1
-    fig, axes = plt.subplots(
-        n_processes, n_cols, figsize=(4 * n_cols, 2.8 * n_processes)
-    )
-
-    scatter_color = "#F24236"
-    lines_color = "#2E86AB"
-
-    for i, proc in enumerate(procs):
-        ax_V, *ax_vars = axes[i]
-        sub_on = data.online.query(f"process == '{proc}'").sort_values("t")
-        exp_idx = data.linear_controls.get_exp_index(proc)
-        interp = data.linear_controls.get_interp(exp_idx)
-        t_min, t_max = float(interp.ts[0]), float(interp.ts[-1])
-        t_smooth = np.linspace(t_min, t_max, 200)
-        interpolated = pd.DataFrame(jax.vmap(interp.evaluate)(t_smooth), columns=variables)
-
-        ax_V.plot(
-            sub_on["t"].to_numpy(),
-            sub_on["V"].to_numpy(),
-            color=lines_color,
-            zorder=2,
-        )
-        step_ts = data.linear_controls.get_step_ts(exp_idx)
-        if step_ts is not None:
-            step_ts = step_ts[np.isfinite(step_ts)]
-        else:
-            step_ts = np.array([])
-        subsub = sub_on.set_index("t").reindex(
-            step_ts, method="nearest", tolerance=1 / 3600
-        )
-        assert len(subsub) == len(subsub.dropna())
-
-        ax_V.set_ylabel(proc, fontsize=10)
-
-        ax_V.scatter(
-            subsub.index,
-            subsub["V"].to_numpy(),
-            s=20,
-            marker="o",
-            color=scatter_color,
-            label="jumps",
-            zorder=1,
-        )
-
-        for ax, var in zip(ax_vars, variables):
-            ax.plot(
-                t_smooth,
-                interpolated[var].to_numpy(),
-                color=lines_color,
-                label="linear",
-                zorder=2,
+def _validate_ctrl_grid(ts, ys, jump_times):
+    """Assert duplicate entries at each jump and warn if values nearly identical."""
+    for jt in jump_times:
+        idxs = np.where(ts == jt)[0]
+        if len(idxs) < 2:
+            raise ValueError(
+                f"Jump time {jt} not duplicated in grid (found {len(idxs)} entries)"
             )
-
-            if var == "T":
-                ax.scatter(
-                    sub_on["t"].to_numpy(),
-                    sub_on["T"].to_numpy(),
-                    s=20,
-                    marker="x",
-                    color=scatter_color,
-                    alpha=0.5,
-                    label="data",
-                    zorder=1,
+        for k in range(len(idxs) - 1):
+            if idxs[k + 1] != idxs[k] + 1:
+                raise ValueError(
+                    f"Jump time {jt} duplicates are not consecutive (indices {idxs})"
                 )
+        if np.allclose(ys[idxs[0]], ys[idxs[-1]], atol=1e-10):
+            logging.warning(
+                f"Jump at t={jt}: pre/post values nearly identical; "
+                "discontinuity may be negligible"
+            )
 
-            if i == 0:
-                ax.set_title(var, fontsize=11)
-    for ax in axes[-1]:
-        ax.set_xlabel("t")
-    ax.grid(True, alpha=0.3)
 
-    axes[0, 0].legend(fontsize=9)
-    axes[0, -1].legend(fontsize=9)
+def load_ctrl_linear_interps_from_hdf5(
+    path,
+    g_cf_per_exp: dict[str, float],
+    ctrl_var_names: tuple[str, ...] = ("BF", "CF", "T", "V"),
+    atol: float = 1e-3,
+    max_depth: int = 12,
+) -> du.AllCtrlLinearInterp:
+    """Load AllCtrlLinearInterp from processed-v1.h5 format.
 
-    fig.tight_layout()
-    fig.savefig(path, dpi=200, bbox_inches="tight")
-    plt.close(fig)
+    Pre-evaluates D, Cf_norm, T onto an adaptive grid using scipy BSplines,
+    storing the result as dfx.LinearInterpolation for fast ODE-solve-time
+    evaluation.  Discontinuities at jump times are captured as duplicate time
+    entries.
+
+    Grid density is controlled by ``atol``: the piecewise-linear approximation
+    error in [D, Cf_norm, T] is guaranteed to be below ``atol`` per component
+    (up to ``2**max_depth`` intervals per segment between jumps).  Choose
+    ``atol`` to be well below the ODE solver's own tolerance.
+    """
+    with h5py.File(str(path), "r") as h5:
+        exps_grp = h5["experiments"]
+        exp_names = sorted(exps_grp.keys())
+        all_ts = []
+        all_ys = []
+        all_jump_times_list = []
+
+        for exp_name in exp_names:
+            g_cf = float(g_cf_per_exp[exp_name])
+            interp_grp = exps_grp[exp_name]["interpolation"]
+
+            trace_segments: dict[str, list] = {}
+            for var in ctrl_var_names:
+                var_grp = interp_grp[var]
+                k = int(var_grp.attrs["k"])
+                segs = []
+                for seg_name in sorted(var_grp.keys()):
+                    knots = var_grp[seg_name]["knots"][()].astype(np.float64)
+                    coeffs = var_grp[seg_name]["coeffs"][()].astype(np.float64)
+                    spl = si.BSpline(knots, coeffs, k)
+                    segs.append(
+                        _SegInfo(
+                            spl=spl,
+                            spl_d=spl.derivative(),
+                            t_lo=float(knots[0]),
+                            t_hi=float(knots[-1]),
+                        )
+                    )
+                trace_segments[var] = segs
+
+            ts_exp, ys_exp, jump_times_exp = _build_ctrl_grid(
+                trace_segments, g_cf, atol=atol, max_depth=max_depth
+            )
+            _validate_ctrl_grid(ts_exp, ys_exp, jump_times_exp)
+            all_ts.append(ts_exp)
+            all_ys.append(ys_exp)
+            all_jump_times_list.append(jump_times_exp)
+
+    max_grid_len = max(len(ts) for ts in all_ts)
+    n_exp = len(exp_names)
+    ts_padded = np.zeros((n_exp, max_grid_len))
+    ys_padded = np.zeros((n_exp, max_grid_len, 3))
+
+    for i, (ts_exp, ys_exp) in enumerate(zip(all_ts, all_ys)):
+        n = len(ts_exp)
+        ts_padded[i, :n] = ts_exp
+        ys_padded[i, :n] = ys_exp
+        if n < max_grid_len:
+            pad = max_grid_len - n
+            # Padding points are never queried by the solver; use a small fixed
+            # step to keep ts strictly increasing beyond the integration domain.
+            ts_padded[i, n:] = ts_exp[-1] + np.arange(1, pad + 1) * 1e-3
+            ys_padded[i, n:] = ys_exp[-1]
+
+    jump_ts = du._pad_jump_ts(all_jump_times_list)
+
+    return du.AllCtrlLinearInterp(
+        ts=jnp.asarray(ts_padded),
+        ys=jnp.asarray(ys_padded),
+        jump_ts=jump_ts,
+        experiment_names=tuple(exp_names),
+    )
 
 
 def plot_splines(data: ParsedData, path: epath.Path):
@@ -595,7 +681,6 @@ if __name__ == "__main__":
 
     save_data_path = out_dir / "data.h5"
     splines_plot_path = out_dir / "splines.png"
-    controls_plot_path = out_dir / "controls.png"
 
     data.write_hdf5(save_data_path)
 
@@ -605,7 +690,3 @@ if __name__ == "__main__":
     # plot original data vs spline interpolations per process/variable (G, Xr, P)
     plot_splines(data, splines_plot_path)
     sys.stderr.write(f"wrote spline plot to '{splines_plot_path}'\n")
-
-    # plot original data vs linear control interpolations per process/variable
-    plot_interpolated_controls(data, controls_plot_path)
-    sys.stderr.write(f"wrote controls plot to '{controls_plot_path}'\n")

@@ -160,7 +160,7 @@ class RHS(templates.RHS):
         D, Cf_norm, _T = control_vals
         qs = params[0]
         ratios = params[1:]
-        Y_XS, Y_PS = args
+        Y_XS, Y_PS, _G_CF = args
 
         # substrate uptake is split into biomass growth, product formation, and
         # maintenance
@@ -181,12 +181,15 @@ class RHS(templates.RHS):
 
 class PerProcessArgs(templates.PerProcessArgs):
     yields: Float[Array, " 2"]
+    g_cf: Float[Array, " n_exp"]
 
     def __init__(self, config: Config, parsed_data: ParsedData | None = None):
         self.yields = jnp.array([config.custom["Y_XS"], config.custom["Y_PS"]])
+        g_cf_map = config.custom["g_cf_per_exp"]
+        self.g_cf = jnp.array([g_cf_map[proc] for proc in parsed_data.processes])
 
-    def __getitem__(self, proc_idx: int) -> Float[Array, " 2"]:
-        return self.yields
+    def __getitem__(self, proc_idx: int) -> Float[Array, " 3"]:
+        return jnp.append(self.yields, self.g_cf[proc_idx])
 
 
 @pytest.fixture(scope="session", params=["LSTM", "FFNN"])
@@ -198,5 +201,6 @@ def custom_config(request):
         "ratios_softmax_temp": 1.0,
         "Y_XS": 0.5,
         "Y_PS": 0.5,
+        "g_cf_per_exp": {},
     }
     return custom

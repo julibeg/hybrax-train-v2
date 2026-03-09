@@ -53,6 +53,13 @@ class PathsConfig(BaseModel):
             "path to parsed data HDF5 file (contains linear controls, splines, etc.)"
         ),
     )
+    ctrl_splines_path: Annotated[
+        epath.Path | None,
+        BeforeValidator(path_validator(name="ctrl splines", is_dir=False, required=False)),
+    ] = Field(
+        default=None,
+        description="path to preprocessed control splines HDF5 (processed-v1.h5)",
+    )
     # file that must exist
     augmented_data_path: Annotated[
         epath.Path, BeforeValidator(path_validator(name="augmented data", is_dir=False))

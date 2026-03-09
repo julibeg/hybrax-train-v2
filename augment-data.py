@@ -14,9 +14,12 @@ os.environ["CUDA_VISIBLE_DEVICES"] = ""
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
 import jax
-import jax.numpy as jnp
 
-import parse_data
+jax.config.update("jax_enable_x64", True)
+
+import jax.numpy as jnp  # noqa: E402
+
+import parse_data  # noqa: E402
 
 
 N_TRACES_PER_EXP = 200
@@ -26,25 +29,32 @@ TRUNCATE_END_ONLY = False
 MIN_WINDOW_FRACTION = 0.3
 CLIP_AT_ZERO = True
 MAX_CPUS = os.cpu_count() // 2
+# H5 variable names for state splines; order must match VAR_NAMES
+STATE_H5_VAR_NAMES = ("G", "X", "P")
+# output column names for the offline DataFrame and augmented data
 VAR_NAMES = ["S", "X", "P"]
+# scale factors for noise std per variable [S, X, P] (scale up S because most
+# measurements are near zero and have very low absolute std)
+ERR_STD_SCALE_FACTORS = np.array([1.5, 1.0, 1.0], dtype=float)
 # "additive" or "multiplicative" (log-normal)
 NOISE_MODEL = ["add", "mult"][1]
 
 # globals initialized in worker processes
-G_SPLINES = None
+G_STATE_STORE = None
 G_ERR_STDS = None
 G_T_END_BY_PROC = None
+G_PROC_NAMES = None
 
 
-def get_err_stds(splines, offline_df):
+def get_err_stds(state_store, proc_names, offline_df):
     # get std between the splines and the measured data
     squared_diffs = [list() for _ in range(len(VAR_NAMES))]
-    for proc_name in splines.keys():
+    for proc_idx, proc_name in enumerate(proc_names):
         df = offline_df.query(f"process == '{proc_name}'")
         for j, var in enumerate(VAR_NAMES):
-            bspl = splines[proc_name][var]
-            pred = bspl(df["t"].values)
-            measured = df[var].values
+            ts = jnp.array(df["t"].values)
+            pred = np.array(state_store.eval_many(proc_idx, j, ts))
+            measured = df[var].values.copy()
             # for glycine we often have a lot of zeros, so we need to mask them out
             measured[measured == 0] = np.nan
             squared_diffs[j].append((pred - measured) ** 2)
@@ -86,20 +96,20 @@ def sample_uniform_window_over_min_length(key, total_time, min_length):
     return t_start, t_end, length
 
 
-def _init_worker(splines, err_stds, t_end_by_exp):
+def _init_worker(state_store, err_stds, t_end_by_exp, proc_names):
     """
-    initialize worker process state: load splines and set globals.
+    Initialize worker process state.
     """
-    global G_SPLINES, G_ERR_STDS, G_T_END_BY_PROC
-    G_SPLINES = splines
-    G_ERR_STDS = np.asarray(err_stds)
-    G_ERR_STDS[0] *= 1.5
+    global G_STATE_STORE, G_ERR_STDS, G_T_END_BY_PROC, G_PROC_NAMES
+    G_STATE_STORE = state_store
+    G_ERR_STDS = err_stds
     G_T_END_BY_PROC = t_end_by_exp
+    G_PROC_NAMES = proc_names
 
 
 def simulate_experiment_traces(exp_name, key):
     """
-    simulate `N_TRACES_PER_EXP` traces for a single experiment.
+    Simulate `N_TRACES_PER_EXP` traces for a single experiment.
 
     Args:
         exp_name: name of the experiment to simulate.
@@ -111,8 +121,9 @@ def simulate_experiment_traces(exp_name, key):
         is time, followed by variables in VAR_NAMES order.
     """
 
-    # use globals set by _init_worker: G_SPLINES, G_ERR_STDS, G_T_END_BY_EXP
+    # use globals set by _init_worker
     t_end_total = float(G_T_END_BY_PROC[exp_name])
+    exp_idx = G_PROC_NAMES.index(exp_name)
 
     per_exp_sim = []
     for _ in range(N_TRACES_PER_EXP):
@@ -145,14 +156,14 @@ def simulate_experiment_traces(exp_name, key):
         ).sort()
 
         simulated_traces.append(ts)
+        var_noise_keys = jax.random.split(noise_key, len(VAR_NAMES))
         for j, var in enumerate(VAR_NAMES):
-            bspl = G_SPLINES[exp_name][var]
-            base_values = jnp.asarray(bspl(np.array(ts)))
+            base_values = G_STATE_STORE.eval_many(exp_idx, j, jnp.array(ts))
 
             if NOISE_MODEL == "add":
                 # add gaussian noise with absolute std from residuals
                 noise_level = (
-                    jax.random.normal(noise_key, N_TIME_POINTS_PER_TRACE)
+                    jax.random.normal(var_noise_keys[j], N_TIME_POINTS_PER_TRACE)
                     * G_ERR_STDS[j]
                 )
                 values = base_values + noise_level
@@ -173,7 +184,7 @@ def simulate_experiment_traces(exp_name, key):
                 # choose mean of log to keep E[factor] = 1
                 log_mean = -0.5 * sigma * sigma
                 # sample equivalent to lognormal by exponentiating a normal draw
-                z = jax.random.normal(noise_key, (N_TIME_POINTS_PER_TRACE,))
+                z = jax.random.normal(var_noise_keys[j], (N_TIME_POINTS_PER_TRACE,))
                 factors = jnp.exp(log_mean + sigma * z)
                 values = base_values * factors
             else:
@@ -190,22 +201,14 @@ def simulate_experiment_traces(exp_name, key):
 
 
 def plot_splines_with_err_std_and_augmented(
-    offline_df, splines, err_stds, var_names, hdf5_path
+    offline_df, state_store, proc_names, err_stds, var_names, hdf5_path
 ):
     """
     Plot splines, offline data, standard deviation bands, and overlay all simulated
     samples as faint background scatter for each process.
-
-    Args:
-        offline_df: DataFrame of offline measurements.
-        splines: DataSplines object with fitted splines per process/variable.
-        err_stds: Array of standard deviations per variable.
-        var_names: List of variable names to plot.
-        hdf5_path: Path to HDF5 file containing simulated traces per process.
     """
 
-    process_names = list(splines.keys())
-    n_processes = len(process_names)
+    n_processes = len(proc_names)
     n_vars = len(var_names)
 
     fig, axes = plt.subplots(
@@ -224,7 +227,7 @@ def plot_splines_with_err_std_and_augmented(
     simulated_color = "#888888"
 
     with h5py.File(hdf5_path, "r") as h5f:
-        for i, process_name in enumerate(process_names):
+        for i, process_name in enumerate(proc_names):
             df = offline_df.query(f"process == '{process_name}'")
             sim = h5f[process_name][:]  # shape: (n_traces, n_points, 1 + n_vars)
 
@@ -244,12 +247,12 @@ def plot_splines_with_err_std_and_augmented(
                     zorder=1,
                 )
 
-                # spline curve
+                # spline curve evaluated via store
                 t_min, t_max = df["t"].min(), df["t"].max()
-                t_smooth = np.linspace(t_min, t_max, 200)
-                spline_values = splines[process_name][var](t_smooth)
+                t_smooth = jnp.linspace(t_min, t_max, 200)
+                spline_values = np.array(state_store.eval_many(i, j, t_smooth))
                 ax.plot(
-                    t_smooth,
+                    np.array(t_smooth),
                     spline_values,
                     color=spline_color,
                     linewidth=2,
@@ -269,10 +272,10 @@ def plot_splines_with_err_std_and_augmented(
                     zorder=4,
                 )
 
-                # error bands
+                # error bands (unscaled, showing actual fit residuals)
                 std_val = err_stds[j]
                 ax.fill_between(
-                    t_smooth,
+                    np.array(t_smooth),
                     spline_values - std_val,
                     spline_values + std_val,
                     color=error_band_color,
@@ -305,12 +308,12 @@ def plot_splines_with_err_std_and_augmented(
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="augment/simulate traces from parsed data"
+        description="augment/simulate traces from processed spline data"
     )
     parser.add_argument(
         "input_file",
         type=epath.Path,
-        help="path to HDF5 file containing parsed data",
+        help="path to processed-v1.h5",
     )
     parser.add_argument(
         "-o",
@@ -321,16 +324,23 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    data = parse_data.ParsedData.from_hdf5(args.input_file)
-    proc_names = data.processes
-    offline_df = data.offline
-    splines = data.splines
+    state_store = parse_data.load_state_splines_from_hdf5(
+        args.input_file, STATE_H5_VAR_NAMES
+    )
+    exp_names = list(state_store.experiment_names)
 
-    err_stds = get_err_stds(splines, offline_df)
-    var_names = VAR_NAMES
+    offline_df = parse_data.extract_raw_df(
+        args.input_file, exp_names, STATE_H5_VAR_NAMES, tuple(VAR_NAMES)
+    )
 
-    # augment / simulate `N_TRACES_PER_EXP` sets of time traces of [S, X, P] (with
-    # random time points and Gaussian noise scaled by the error std) per process
+    with h5py.File(str(args.input_file), "r") as h5:
+        t_end_by_exp = {
+            exp_name: float(h5["experiments"][exp_name].attrs["range_end"])
+            for exp_name in exp_names
+        }
+
+    orig_err_stds = get_err_stds(state_store, exp_names, offline_df)
+    scaled_err_stds = orig_err_stds * ERR_STD_SCALE_FACTORS
 
     # create directory if it doesn't exist
     out_dir = args.outdir / (
@@ -350,44 +360,37 @@ if __name__ == "__main__":
     hdf5_path = out_dir / "data.h5"
     plot_path = out_dir / "plot.png"
 
-    # build per-experiment t_end in parent
-    t_end_by_exp = {
-        proc_name: float(offline_df.query(f"process == '{proc_name}'")["t"].max())
-        for proc_name in splines.keys()
-    }
-
     # parallel simulate per experiment using spawn start method (jax-safe)
-    keys = jax.random.split(jax.random.PRNGKey(0), len(proc_names))
+    keys = jax.random.split(jax.random.PRNGKey(0), len(exp_names))
 
     ctx = mp.get_context("spawn")
     with ctx.Pool(
-        processes=min(MAX_CPUS, len(proc_names)),
+        processes=min(MAX_CPUS, len(exp_names)),
         initializer=_init_worker,
-        initargs=(splines, err_stds, t_end_by_exp),
+        initargs=(state_store, scaled_err_stds, t_end_by_exp, exp_names),
     ) as pool:
-        results = pool.starmap(simulate_experiment_traces, zip(proc_names, keys))
+        results = pool.starmap(simulate_experiment_traces, zip(exp_names, keys))
 
     # turn the `results` list into a dict so that we can maintain the order of
-    # `proc_names` that we read from the ParsedData HDF5 file
+    # `exp_names` that we read from the H5 file
     results = dict(results)
 
     # write simulated traces for plotting/inspection
     with h5py.File(hdf5_path, "w") as h5f:
-        h5f.attrs["var_names"] = var_names
-        # also store proc names so that we can read them in original order (we could
-        # also use `track_order=True`, but this is more explicit)
-        h5f.attrs["proc_names"] = proc_names
-        for proc_name in proc_names:
+        h5f.attrs["var_names"] = VAR_NAMES
+        # also store exp names so that we can read them in original order
+        h5f.attrs["proc_names"] = exp_names
+        for exp_name in exp_names:
             h5f.create_dataset(
-                proc_name,
-                data=results[proc_name],
+                exp_name,
+                data=results[exp_name],
                 compression="gzip",
                 compression_opts=6,
             )
-            print(f"Added {proc_name} to h5 file")
+            print(f"Added {exp_name} to h5 file")
 
     fig_sim, axes_sim = plot_splines_with_err_std_and_augmented(
-        offline_df, splines, err_stds, var_names, hdf5_path
+        offline_df, state_store, exp_names, orig_err_stds, VAR_NAMES, hdf5_path
     )
     fig_sim.savefig(str(plot_path), dpi=200, bbox_inches="tight")
     print(f"Saved plot to '{plot_path}'")

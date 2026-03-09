@@ -1,153 +1,598 @@
 from __future__ import annotations
 from abc import ABC, abstractmethod
-from typing import Sequence
+from math import comb
 
-from etils import epath
-import h5py
 import numpy as np
-import scipy.interpolate as si
+from scipy.interpolate import PPoly
 
 from jax import lax
+import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float, Int
-import diffrax as dfx
 import equinox as eqx
+import diffrax as dfx
 
 
-class CtrlLinInterp(eqx.Module):
-    _interp: dfx.LinearInterpolation
-    step_ts: Float[Array, " step_ts"] | None
+# ===================================================================
+# Evaluation kernels (power basis / Horner)
+# ===================================================================
+
+
+def eval_power_basis(x, breaks, coeffs, n_pieces):
+    """
+    Evaluate a piecewise cubic in power form at *x* (left-continuous).
+
+    *coeffs* has shape `(n_pieces_padded, 4)` with columns `[a, b, c, d]` so that piece
+    *i* is `a + b*(x - breaks[i]) + c*(x - breaks[i])^2 + d*(x - breaks[i])^3`
+    """
+    i = jnp.searchsorted(breaks, x, side="left") - 1
+    i = jnp.clip(i, 0, n_pieces - 1)
+
+    frac = x - breaks[i]
+    a, b, c, d = coeffs[i, 0], coeffs[i, 1], coeffs[i, 2], coeffs[i, 3]
+    return a + frac * (b + frac * (c + frac * d))
+
+
+def eval_power_basis_deriv(x, breaks, coeffs, n_pieces):
+    """
+    Evaluate the first derivative of a piecewise cubic in power form at *x*.
+
+    Given piece coefficients [a, b, c, d] for a + b*h + c*h² + d*h³,
+    the derivative is b + 2c*h + 3d*h².
+    """
+    i = jnp.searchsorted(breaks, x, side="left") - 1
+    i = jnp.clip(i, 0, n_pieces - 1)
+
+    frac = x - breaks[i]
+    b, c, d = coeffs[i, 1], coeffs[i, 2], coeffs[i, 3]
+    return b + frac * (2.0 * c + frac * (3.0 * d))
+
+
+def eval_power_basis_val_and_deriv(x, breaks, coeffs, n_pieces):
+    """
+    Evaluate both the value and first derivative in a single searchsorted pass.
+    """
+    i = jnp.searchsorted(breaks, x, side="left") - 1
+    i = jnp.clip(i, 0, n_pieces - 1)
+
+    frac = x - breaks[i]
+    a, b, c, d = coeffs[i, 0], coeffs[i, 1], coeffs[i, 2], coeffs[i, 3]
+    val = a + frac * (b + frac * (c + frac * d))
+    deriv = b + frac * (2.0 * c + frac * (3.0 * d))
+    return val, deriv
+
+
+# ===================================================================
+# PPoly conversion helpers
+# ===================================================================
+
+
+def _tck_to_clean_ppoly(tck):
+    """
+    Convert a (t, c, k) spline to a PPoly with degenerate zero-width pieces removed.
+
+    PPoly.from_spline preserves the repeated endpoint knots from a clamped B-spline as
+    zero-width "degenerate" pieces whose coefficients differ from the adjacent real
+    piece (they expand the same polynomial around a different base point). Stripping
+    them gives a compact, unambiguous representation where every piece has positive
+    width and the left boundary of each piece is the correct expansion point.
+    """
+    pp = PPoly.from_spline(tck)
+    real_idx = np.where(np.diff(pp.x) > 0)[0]
+    x = np.append(pp.x[real_idx], pp.x[real_idx[-1] + 1])
+    c = pp.c[:, real_idx]
+    return PPoly(c, x)
+
+
+# ===================================================================
+# Segment endpoint snapping
+# ===================================================================
+
+
+def _snap_ppoly_left_base(pp, new_x0):
+    """
+    Move `pp.x[0]` to `new_x0`, re-expressing the first piece's coefficients
+    around the new base so that the polynomial values are unchanged.
+    """
+    old_x0 = float(pp.x[0])
+    delta = old_x0 - float(new_x0)
+    if delta == 0.0:
+        return pp
+
+    c = pp.c[:, 0]
+    k = c.shape[0] - 1
+    a = c[::-1].copy()
+    a_new = np.zeros_like(a)
+    for j in range(k + 1):
+        for p in range(j, k + 1):
+            a_new[j] += comb(p, j) * a[p] * ((-delta) ** (p - j))
+
+    c_new = pp.c.copy()
+    c_new[:, 0] = a_new[::-1]
+    x_new = pp.x.copy()
+    x_new[0] = float(new_x0)
+    return PPoly(c_new, x_new)
+
+
+def _snap_trace_segments(trace_splines, jump_times):
+    """
+    Snap adjacent segment endpoints to the corresponding jump times.
+
+    Returns a list of (t, c, k=3) tuples ready for merging.
+    """
+    pps = [_tck_to_clean_ppoly(tck) for tck in trace_splines]
+    for i, jt in enumerate(jump_times):
+        jt = float(jt)
+
+        x = pps[i].x.copy()
+        x[-1] = jt
+        pps[i] = PPoly(pps[i].c, x)
+
+        pps[i + 1] = _snap_ppoly_left_base(pps[i + 1], jt)
+
+    return [_ppoly_to_cubic_tck(pp) for pp in pps]
+
+
+def _ppoly_to_cubic_tck(pp):
+    """Convert a clean PPoly (degree <= 3) to a clamped cubic B-spline (t, c, k=3)."""
+    pc = pp.c
+    breaks = pp.x
+    n_pieces = pc.shape[1]
+
+    if pc.shape[0] < 4:
+        padded = np.zeros((4, n_pieces))
+        padded[4 - pc.shape[0] :] = pc
+        pc = padded
+
+    new_knots = np.concatenate(
+        [
+            np.repeat(breaks[0:1], 4),
+            np.repeat(breaks[1:-1], 3),
+            np.repeat(breaks[-1:], 4),
+        ]
+    )
+
+    new_coeffs = np.empty(3 * n_pieces + 1)
+    for j in range(n_pieces):
+        h = breaks[j + 1] - breaks[j]
+        a3, a2, a1, a0 = pc[0, j], pc[1, j], pc[2, j], pc[3, j]
+        P0 = a0
+        P1 = a0 + h * a1 / 3
+        P2 = a0 + 2 * h * a1 / 3 + h**2 * a2 / 3
+        P3 = a0 + h * a1 + h**2 * a2 + h**3 * a3
+        new_coeffs[3 * j] = P0
+        new_coeffs[3 * j + 1] = P1
+        new_coeffs[3 * j + 2] = P2
+        if j == n_pieces - 1:
+            new_coeffs[3 * j + 3] = P3
+
+    return new_knots, new_coeffs, 3
+
+
+# ===================================================================
+# Per-trace merge
+# ===================================================================
+
+
+def merge_segments_power(splines):
+    """
+    Convert and merge per-segment (t, c, k) tuples into power basis.
+
+    Returns (breaks, coeffs) where coeffs has shape `(n_pieces, 4)` with columns
+    `[a, b, c, d]`.
+    """
+    all_breaks = []
+    all_coeffs = []
+
+    for idx, tck in enumerate(splines):
+        pp = _tck_to_clean_ppoly(tck)
+        pc = pp.c
+        if pc.shape[0] < 4:
+            padded = np.zeros((4, pc.shape[1]))
+            padded[4 - pc.shape[0] :] = pc
+            pc = padded
+
+        if idx == 0:
+            all_breaks.append(pp.x)
+        else:
+            all_breaks.append(pp.x[1:])
+
+        all_coeffs.append(np.stack([pc[3], pc[2], pc[1], pc[0]], axis=-1))
+
+    breaks = np.concatenate(all_breaks)
+    coeffs = np.concatenate(all_coeffs, axis=0)
+    return breaks, coeffs
+
+
+# ===================================================================
+# Jump time padding
+# ===================================================================
+
+
+def _pad_jump_ts(per_exp_jumps):
+    """Pad per-experiment jump lists with inf to a rectangular jump_ts array."""
+    max_jumps = max(1, max((len(j) for j in per_exp_jumps), default=0))
+    jump_ts_np = np.full((len(per_exp_jumps), max_jumps), np.inf)
+    for i, jumps in enumerate(per_exp_jumps):
+        jump_ts_np[i, : len(jumps)] = jumps
+    return jnp.asarray(jump_ts_np)
+
+
+# ===================================================================
+# Adaptive grid construction
+# ===================================================================
+
+
+def _adaptive_refine(func, t_lo, t_hi, y_lo, y_hi, atol, depth, ts_out, ys_out):
+    """Recursive midpoint refinement helper for adaptive_grid.
+
+    Checks the linear-interpolation error at three interior probe points (1/3, 1/2, 2/3)
+    to avoid being fooled by functions that happen to vanish at the midpoint while still
+    deviating substantially elsewhere (e.g. sin over an even number of half-periods).
+    The split always occurs at 1/2.
+    """
+    if depth == 0:
+        return
+    t_mid = 0.5 * (t_lo + t_hi)
+    y_mid_true = np.asarray(func(t_mid), dtype=float)
+    y_mid_linear = 0.5 * (y_lo + y_hi)
+    # Probe at 1/3 and 2/3 to catch symmetric / periodic traps
+    t_p1 = (2.0 * t_lo + t_hi) / 3.0
+    t_p2 = (t_lo + 2.0 * t_hi) / 3.0
+    y_p1_true = np.asarray(func(t_p1), dtype=float)
+    y_p2_true = np.asarray(func(t_p2), dtype=float)
+    y_p1_linear = (2.0 * y_lo + y_hi) / 3.0
+    y_p2_linear = (y_lo + 2.0 * y_hi) / 3.0
+    max_err = max(
+        np.max(np.abs(y_mid_true - y_mid_linear)),
+        np.max(np.abs(y_p1_true - y_p1_linear)),
+        np.max(np.abs(y_p2_true - y_p2_linear)),
+    )
+    if max_err <= atol:
+        return
+    _adaptive_refine(
+        func, t_lo, t_mid, y_lo, y_mid_true, atol, depth - 1, ts_out, ys_out
+    )
+    ts_out.append(t_mid)
+    ys_out.append(y_mid_true)
+    _adaptive_refine(
+        func, t_mid, t_hi, y_mid_true, y_hi, atol, depth - 1, ts_out, ys_out
+    )
+
+
+def adaptive_grid(
+    func,
+    t_lo: float,
+    t_hi: float,
+    atol: float = 1e-3,
+    max_depth: int = 12,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Build a 1-D adaptive grid approximating ``func(t)`` as piecewise-linear.
+
+    Uses recursive midpoint refinement: each interval ``[a, b]`` is split at
+    its midpoint unless the maximum absolute component-wise error of the linear
+    interpolant at that midpoint is less than ``atol``.  Recursion stops after
+    ``max_depth`` splits, limiting the finest interval to
+    ``(t_hi - t_lo) / 2**max_depth``.
+
+    Parameters
+    ----------
+    func : callable
+        Maps a scalar ``float`` to a scalar or 1-D ``np.ndarray``.  Evaluated
+        at O(n) points, where n is the number of output grid points.
+    t_lo, t_hi : float
+        Domain bounds.  Both are always present in the returned ``ts``.
+    atol : float
+        Maximum allowed absolute interpolation error per output component.
+        Analogous to the ``atol`` of an ODE solver: choose it to be
+        comfortably below the solver's own tolerance.
+    max_depth : int
+        Maximum recursion depth. Guards against pathological functions.
+        ``max_depth=12`` allows up to ``2**12 = 4096`` intervals.
+
+    Returns
+    -------
+    ts : np.ndarray, shape (n,)
+        Sorted sample points, always including ``t_lo`` and ``t_hi``.
+    ys : np.ndarray, shape (n,) or (n, d)
+        Function values at the sample points.
+    """
+    y_lo = np.asarray(func(t_lo), dtype=float)
+    y_hi = np.asarray(func(t_hi), dtype=float)
+    ts_out: list[float] = [t_lo]
+    ys_out: list[np.ndarray] = [y_lo]
+    _adaptive_refine(func, t_lo, t_hi, y_lo, y_hi, atol, max_depth, ts_out, ys_out)
+    ts_out.append(t_hi)
+    ys_out.append(y_hi)
+    return np.array(ts_out), np.array(ys_out)
+
+
+# ===================================================================
+# Validation helper
+# ===================================================================
+
+
+def _collect_k1_interior_knots(trace_splines):
+    """Collect interior knots of k=1 segments (slope discontinuities)."""
+    k1_knots: set[float] = set()
+    for tck in trace_splines:
+        if tck[2] == 1:
+            pp = _tck_to_clean_ppoly(tck)
+            for x in pp.x[1:-1]:
+                k1_knots.add(float(x))
+    return k1_knots
+
+
+def _validate_reference_jumps_for_trace(
+    trace_splines, reference_jumps_exp, exp_idx, trace_idx
+):
+    """Validate jump count and bracketing against adjacent segment knot ranges."""
+    n_segments = len(trace_splines)
+    expected = n_segments - 1
+    got = len(reference_jumps_exp)
+    if got != expected:
+        raise ValueError(
+            "reference_jumps length mismatch for "
+            f"exp={exp_idx}, trace={trace_idx}: expected {expected}, got {got}"
+        )
+    for jump_idx in range(expected):
+        left_last = float(trace_splines[jump_idx][0][-1])
+        right_first = float(trace_splines[jump_idx + 1][0][0])
+        jump_t = float(reference_jumps_exp[jump_idx])
+        if not (left_last <= jump_t <= right_first):
+            raise ValueError(
+                "reference_jumps value is outside adjacent segment knot ranges for "
+                f"exp={exp_idx}, trace={trace_idx}, jump_idx={jump_idx}: "
+                f"jump={jump_t}, left_last={left_last}, right_first={right_first}"
+            )
+
+
+# ===================================================================
+# Shared construction helper
+# ===================================================================
+
+
+def _build_padded_spline_arrays(experiments, reference_jumps=None):
+    """
+    Build padded (n_exp, n_traces, ...) numpy arrays from per-segment splines.
+
+    Returns (breaks_np, coeffs_np, n_pieces_np, break_stride, piece_stride, per_exp_jumps).
+    """
+    n_exp = len(experiments)
+    n_traces = len(experiments[0])
+
+    all_breaks = []
+    all_coeffs = []
+    all_n_pieces = []
+    per_exp_jumps = []
+
+    for exp_idx, exp in enumerate(experiments):
+        exp_breaks = []
+        exp_coeffs = []
+        exp_n_pieces = []
+        segment_boundaries: set[float] = set()
+        k1_interior_knots: set[float] = set()
+
+        ref_per_exp = reference_jumps[exp_idx] if reference_jumps is not None else None
+
+        for trace_idx, trace_splines in enumerate(exp):
+            k1_interior_knots.update(_collect_k1_interior_knots(trace_splines))
+
+            trace_jumps = ref_per_exp[trace_idx] if ref_per_exp is not None else []
+            segment_boundaries.update(float(jt) for jt in trace_jumps)
+
+            n_segments = len(trace_splines)
+            if trace_jumps and n_segments > 1:
+                ref_arr = np.asarray(trace_jumps, dtype=np.float64)
+                _validate_reference_jumps_for_trace(
+                    trace_splines, ref_arr, exp_idx, trace_idx
+                )
+                trace_splines = _snap_trace_segments(trace_splines, ref_arr.tolist())
+
+            breaks_arr, coeffs_arr = merge_segments_power(trace_splines)
+            exp_breaks.append(breaks_arr)
+            exp_coeffs.append(coeffs_arr)
+            exp_n_pieces.append(coeffs_arr.shape[0])
+
+        all_breaks.append(exp_breaks)
+        all_coeffs.append(exp_coeffs)
+        all_n_pieces.append(exp_n_pieces)
+        per_exp_jumps.append(sorted(segment_boundaries | k1_interior_knots))
+
+    break_stride = max(len(b) for eb in all_breaks for b in eb)
+    piece_stride = break_stride - 1
+
+    breaks_np = np.full((n_exp, n_traces, break_stride), np.inf)
+    coeffs_np = np.zeros((n_exp, n_traces, piece_stride, 4))
+    n_pieces_np = np.zeros((n_exp, n_traces), dtype=np.int32)
+
+    for exp_idx in range(n_exp):
+        for trace_idx in range(n_traces):
+            b = all_breaks[exp_idx][trace_idx]
+            c = all_coeffs[exp_idx][trace_idx]
+            breaks_np[exp_idx, trace_idx, : len(b)] = b
+            coeffs_np[exp_idx, trace_idx, : c.shape[0]] = c
+            n_pieces_np[exp_idx, trace_idx] = all_n_pieces[exp_idx][trace_idx]
+
+    return breaks_np, coeffs_np, n_pieces_np, break_stride, piece_stride, per_exp_jumps
+
+
+# ===================================================================
+# BSpline control classes
+# ===================================================================
+
+
+class CtrlBSpline(eqx.Module):
+    """Per-experiment BSpline control evaluator."""
+
+    breaks: Float[Array, " n_traces break_stride"]
+    coeffs: Float[Array, " n_traces piece_stride 4"]
+    n_pieces: Int[Array, " n_traces"]
+    g_cf: Float[Array, ""]
+
+    def evaluate(self, t) -> Float[Array, "3"]:
+        """Evaluate [D, Cf_norm, T] at time t."""
+        # Fused eval: single searchsorted per trace gives both value and derivative.
+        # Traces are [BF, CF, T, V]; we need derivs for BF,CF and vals for T,V.
+        vals, derivs = jax.vmap(
+            eval_power_basis_val_and_deriv, in_axes=(None, 0, 0, 0)
+        )(t, self.breaks, self.coeffs, self.n_pieces)
+        BF_d, CF_d, T_val, V_val = derivs[0], derivs[1], vals[2], vals[3]
+        D = (CF_d + BF_d) / V_val
+        Cf_norm = CF_d * self.g_cf / V_val
+        return jnp.array([D, Cf_norm, T_val])
+
+    def evaluate_deriv(self, t) -> Float[Array, "3"]:
+        """Analytic derivative of [D(t), Cf_norm(t), T(t)] w.r.t. t."""
+        return jax.jacfwd(self.evaluate)(t)
+
+
+class AllCtrlBSpline(eqx.Module):
+    """All-experiment BSpline control store."""
+
+    breaks: Float[Array, "n_exp n_traces break_stride"]
+    coeffs: Float[Array, " n_exp n_traces piece_stride 4"]
+    n_pieces: Int[Array, " n_exp n_traces"]
+    g_cf: Float[Array, " n_exp"]
+    jump_ts: Float[Array, " n_exp max_jumps"]
+    break_stride: int = eqx.field(static=True)
+    piece_stride: int = eqx.field(static=True)
+    experiment_names: tuple[str, ...] = eqx.field(static=True)
     variable_names: tuple[str, ...] = eqx.field(static=True)
 
     def __init__(
         self,
-        ts: Float[Array, " time_points"],
-        ys: Float[Array, " time_points ..."],
-        variable_names: Sequence[str],
-        step_ts: Float[Array, " step_ts"] | None,
+        experiments,
+        g_cf_per_exp,
+        reference_jumps,
+        variable_names,
+        experiment_names,
     ):
-        self._interp = dfx.LinearInterpolation(ts=jnp.asarray(ts), ys=jnp.asarray(ys))
-        self.step_ts = step_ts
-        self.variable_names = tuple(variable_names)
-
-    def __call__(self, t: float) -> Float[Array, " ..."]:
-        return self._interp.evaluate(t)
-
-    def _pad_step_ts(self, pad_to: int) -> Float[Array, " pad_to"]:
-        if self.step_ts is None:
-            return jnp.full(pad_to, jnp.inf)
-        return jnp.pad(
-            self.step_ts, (0, pad_to - len(self.step_ts)), constant_values=jnp.inf
+        breaks_np, coeffs_np, n_pieces_np, break_stride, piece_stride, per_exp_jumps = (
+            _build_padded_spline_arrays(experiments, reference_jumps)
         )
-
-    def with_padded_step_ts(self, pad_to: int) -> CtrlLinInterp:
-        return self.__class__(
-            ts=self._interp.ts,
-            ys=self._interp.ys,
-            step_ts=self._pad_step_ts(pad_to),
-            variable_names=self.variable_names,
-        )
-
-    @property
-    def ts(self) -> Float[Array, " time_points"]:
-        return self._interp.ts
-
-    @property
-    def ys(self) -> Float[Array, " time_points ..."]:
-        return self._interp.ys
-
-
-class AllCtrlLinInterp(eqx.Module):
-    _ts: Float[Array, " experiments time_points"]
-    _ys: Float[Array, " experiments time_points variables"]
-    _step_ts: Float[Array, " experiments steps"] | None
-    experiment_names: tuple[str] = eqx.field(static=True)
-    variable_names: tuple[str] = eqx.field(static=True)
-
-    def __init__(
-        self,
-        all_ctrl_interps: Sequence[CtrlLinInterp],
-        experiment_names: Sequence[str],
-    ):
-        if not all_ctrl_interps:
-            raise ValueError("`all_ctrl_interps` must not be empty")
-        if len(all_ctrl_interps) != len(experiment_names):
-            raise ValueError("`experiment_names` must match `all_ctrl_interps`")
-
-        first_interp = all_ctrl_interps[0]
-        variable_names = first_interp.variable_names
-        n_time_points = first_interp.ts.shape[0]
-        y_shape = first_interp.ys.shape
-
-        if len(y_shape) > 2:
-            raise ValueError("`ys` must have at most 2 dimensions")
-
-        if n_time_points != y_shape[0]:
-            raise ValueError("`ts` and `ys` must have the same number of time points")
-
-        # make sure each `CtrlLinInterp` has the same `variable_names` and dimensions
-        for interp in all_ctrl_interps:
-            if interp.variable_names != variable_names:
-                raise ValueError(
-                    "All `CtrlLinInterp` objects must have same `variable_names`"
-                )
-            if interp.ys.shape != y_shape:
-                raise ValueError(
-                    "All `CtrlLinInterp` objects must have matching `ys` shapes"
-                )
-
-        all_ts = []
-        all_ys = []
-        max_step_ts = 0
-
-        for interp in all_ctrl_interps:
-            ts = jnp.atleast_1d(jnp.asarray(interp.ts))
-            ys = jnp.atleast_2d(jnp.asarray(interp.ys))
-
-            all_ts.append(ts)
-            all_ys.append(ys)
-            if interp.step_ts is not None:
-                max_step_ts = max(max_step_ts, len(interp.step_ts))
-
-        # stack the arrays
-        all_ts = jnp.stack(all_ts, axis=0)
-        all_ys = jnp.stack(all_ys, axis=0)
-        # `all_step_ts` is right-padded with `jnp.inf`
-        if max_step_ts > 0:
-            # use numpy here so that we can modify it in-place and then we convert to
-            # JAX later
-            all_step_ts = np.full((len(all_ctrl_interps), max_step_ts), np.inf)
-            for i, interp in enumerate(all_ctrl_interps):
-                if interp.step_ts is not None:
-                    all_step_ts[i, : len(interp.step_ts)] = interp.step_ts
-            all_step_ts = jnp.asarray(all_step_ts)
-        else:
-            all_step_ts = None
-
-        self._ts = all_ts
-        self._ys = all_ys
-        self._step_ts = all_step_ts
+        self.breaks = jnp.asarray(breaks_np)
+        self.coeffs = jnp.asarray(coeffs_np)
+        self.n_pieces = jnp.asarray(n_pieces_np)
+        self.g_cf = jnp.asarray(g_cf_per_exp)
+        self.jump_ts = _pad_jump_ts(per_exp_jumps)
+        self.break_stride = break_stride
+        self.piece_stride = piece_stride
         self.experiment_names = tuple(experiment_names)
         self.variable_names = tuple(variable_names)
 
     def __len__(self) -> int:
         return len(self.experiment_names)
 
-    @property
-    def shape(self) -> tuple[int, int, int]:
-        # (n_experiments, n_time_points, n_variables)
-        return self._ts.shape[0], self._ts.shape[1], self._ys.shape[2]
+    def get_controls(self, exp_idx) -> CtrlBSpline:
+        return CtrlBSpline(
+            breaks=self.breaks[exp_idx],
+            coeffs=self.coeffs[exp_idx],
+            n_pieces=self.n_pieces[exp_idx],
+            g_cf=self.g_cf[exp_idx],
+        )
 
-    def get_interp(self, exp_index: Int[Array, ""]) -> dfx.LinearInterpolation:
-        return dfx.LinearInterpolation(ts=self._ts[exp_index], ys=self._ys[exp_index])
-
-    def get_step_ts(self, exp_index: Int[Array, ""]) -> Float[Array, " steps"] | None:
-        if self._step_ts is None:
-            return None
-        return self._step_ts[exp_index]
+    def get_jump_ts(self, exp_idx) -> Float[Array, " max_jumps"]:
+        return self.jump_ts[exp_idx]
 
     def get_exp_index(self, exp_name: str) -> int:
         return self.experiment_names.index(exp_name)
+
+
+# ===================================================================
+# Linear interpolation control classes
+# ===================================================================
+
+
+class CtrlLinearInterp(eqx.Module):
+    """Per-experiment pre-evaluated linear interpolation control evaluator."""
+
+    interp: dfx.LinearInterpolation  # ts: (grid_len,), ys: (grid_len, 3)
+
+    def evaluate(self, t) -> Float[Array, "3"]:
+        """Evaluate [D, Cf_norm, T] at time t via linear interpolation."""
+        return self.interp.evaluate(t)
+
+
+class AllCtrlLinearInterp(eqx.Module):
+    """All-experiment pre-evaluated linear interpolation control store."""
+
+    ts: Float[Array, "n_exp max_grid_len"]
+    ys: Float[Array, "n_exp max_grid_len 3"]
+    jump_ts: Float[Array, "n_exp max_jumps"]
+    experiment_names: tuple[str, ...] = eqx.field(static=True)
+
+    def get_controls(self, exp_idx) -> CtrlLinearInterp:
+        return CtrlLinearInterp(
+            interp=dfx.LinearInterpolation(ts=self.ts[exp_idx], ys=self.ys[exp_idx])
+        )
+
+    def get_jump_ts(self, exp_idx) -> Float[Array, " max_jumps"]:
+        return self.jump_ts[exp_idx]
+
+    def get_exp_index(self, exp_name: str) -> int:
+        return self.experiment_names.index(exp_name)
+
+    def __len__(self) -> int:
+        return len(self.experiment_names)
+
+
+# ===================================================================
+# State variable spline store
+# ===================================================================
+
+
+class StateSplineStore(eqx.Module):
+    """
+    Power-basis spline store for per-experiment, per-variable state traces.
+
+    Evaluates raw spline values (not derived control quantities).
+    Intended for data augmentation: sample base values from the fitted splines
+    and add noise.
+    """
+
+    breaks: Float[Array, " n_exp n_vars break_stride"]
+    coeffs: Float[Array, " n_exp n_vars piece_stride 4"]
+    n_pieces: Int[Array, " n_exp n_vars"]
+    break_stride: int = eqx.field(static=True)
+    piece_stride: int = eqx.field(static=True)
+    experiment_names: tuple[str, ...] = eqx.field(static=True)
+    variable_names: tuple[str, ...] = eqx.field(static=True)
+
+    def __init__(
+        self, experiments, variable_names, experiment_names, reference_jumps=None
+    ):
+        breaks_np, coeffs_np, n_pieces_np, break_stride, piece_stride, _ = (
+            _build_padded_spline_arrays(experiments, reference_jumps)
+        )
+        self.breaks = jnp.asarray(breaks_np)
+        self.coeffs = jnp.asarray(coeffs_np)
+        self.n_pieces = jnp.asarray(n_pieces_np)
+        self.break_stride = break_stride
+        self.piece_stride = piece_stride
+        self.experiment_names = tuple(experiment_names)
+        self.variable_names = tuple(variable_names)
+
+    def get_exp_index(self, exp_name: str) -> int:
+        return self.experiment_names.index(exp_name)
+
+    def eval_one(self, exp_idx, var_idx, t):
+        """Evaluate spline for one experiment, one variable, at scalar time t."""
+        return eval_power_basis(
+            t,
+            self.breaks[exp_idx, var_idx],
+            self.coeffs[exp_idx, var_idx],
+            self.n_pieces[exp_idx, var_idx],
+        )
+
+    def eval_many(self, exp_idx, var_idx, ts):
+        """Evaluate spline for one experiment, one variable, at array of times ts."""
+        return jax.vmap(lambda t: self.eval_one(exp_idx, var_idx, t))(ts)
+
+
+# ===================================================================
+# Scaler classes
+# ===================================================================
 
 
 class Scaler(eqx.Module, ABC):
@@ -213,71 +658,3 @@ class StandardScaler(Scaler):
 
     def check_input_size(self, length: int) -> bool:
         return length == len(self.means)
-
-
-def get_step_ts(t, y, std_factor=1.0):
-    """
-    Get the times of large 1st derivatives in `y` (e.g. volume drops due to sampling).
-    """
-    t = np.asarray(t)
-    y = np.asarray(y)
-
-    grad = np.gradient(y, t)
-
-    # mark times with negative gradient larger than `std_factor` standard deviations
-    # below the mean of the gradient
-    grad_mean = grad.mean()
-    grad_std = np.absolute(grad).std()
-    mask = np.abs(grad - grad_mean) > grad_std * std_factor
-    return t[mask]
-
-
-def save_offline_bsplines_hdf5(
-    fitted_splines: dict[str, dict[str, si.BSpline]],
-    path: epath.Path | str,
-) -> None:
-    """
-    Save per-process, per-variable spline parameters to HDF5.
-
-    Each value in `fitted_splines[proc][var]` is a `scipy.interpolate.BSpline`. We store
-    `t`, `c`, and `k` datasets.
-    """
-    path = epath.Path(path)
-    if not path.parent.exists():
-        raise FileNotFoundError(f"parent directory '{path.parent}' does not exist")
-
-    with h5py.File(str(path), "w") as h5:
-        for proc, var_splines in fitted_splines.items():
-            grp_proc = h5.create_group(proc)
-
-            for var_name, spline in var_splines.items():
-                t, c, k = spline.tck
-                grp_var = grp_proc.create_group(var_name)
-                grp_var.create_dataset("t", data=np.asarray(t))
-                grp_var.create_dataset("c", data=np.asarray(c))
-                grp_var.create_dataset("k", data=np.asarray(k))
-
-
-def load_offline_bsplines_hdf5(
-    path: epath.Path | str,
-) -> dict[str, dict[str, si.BSpline]]:
-    """
-    Load per-process, per-variable BSplines from an HDF5 file created by
-    `save_offline_univariate_splines_hdf5`.
-    """
-    path = epath.Path(path)
-    splines: dict[str, dict[str, si.BSpline]] = {}
-
-    with h5py.File(str(path), "r") as h5:
-        for proc in h5.keys():
-            grp_proc = h5[proc]
-            splines[proc] = {}
-            for var_name in grp_proc.keys():
-                grp_var = grp_proc[var_name]
-                t = grp_var["t"][()]
-                c = grp_var["c"][()]
-                k = grp_var["k"][()]
-                bspl = si.BSpline(t, c, k)
-                splines[proc][var_name] = bspl
-
-    return splines
