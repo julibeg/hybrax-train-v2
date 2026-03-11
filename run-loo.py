@@ -2,6 +2,7 @@ import argparse
 import multiprocessing as mp
 import os
 import sys
+import time
 import traceback
 
 from etils import epath
@@ -52,6 +53,19 @@ def setup_environment(config) -> None:
     os.environ["XLA_PYTHON_CLIENT_PREALLOCATE"] = "false"
 
 
+def _timed(label: str, val_idx: int):
+    """Context manager that prints elapsed time for a labeled setup step."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def _ctx():
+        t0 = time.time()
+        yield
+        print(f"[fold {val_idx:03d}] {label}: {time.time() - t0:.2f}s", flush=True)
+
+    return _ctx()
+
+
 def _run_fold(fold_payload: dict) -> dict:
     """Train a single LOO fold in a worker process."""
     # unpack the payload
@@ -67,41 +81,50 @@ def _run_fold(fold_payload: dict) -> dict:
 
     key, model_key = jax.random.split(key)
 
-    control_splines = parse_data.load_ctrl_linear_interps_from_hdf5(
-        config.paths.ctrl_splines_path, g_cf_per_exp=config.custom["g_cf_per_exp"]
-    )
+    with _timed("load_ctrl_linear_interps_from_hdf5", val_idx):
+        control_splines = parse_data.load_ctrl_linear_interps_from_hdf5(
+            config.paths.ctrl_splines_path,
+            g_cf_per_exp=config.custom["g_cf_per_exp"],
+            atol=0.1,
+        )
     experiment_names = list(control_splines.experiment_names)
-    offline_df = parse_data.extract_raw_df(
-        config.paths.ctrl_splines_path,
-        experiment_names,
-        ("G", "X", "P"),
-        ("S", "X", "P"),
-    )
-    online_df = parse_data.extract_raw_df(
-        config.paths.ctrl_splines_path,
-        experiment_names,
-        ("T",),
-    )
+
+    with _timed("extract_raw_df (offline)", val_idx):
+        offline_df = parse_data.extract_raw_df(
+            config.paths.ctrl_splines_path,
+            experiment_names,
+            ("G", "X", "P"),
+            ("S", "X", "P"),
+        )
+    with _timed("extract_raw_df (online)", val_idx):
+        online_df = parse_data.extract_raw_df(
+            config.paths.ctrl_splines_path,
+            experiment_names,
+            ("T",),
+        )
     parsed_data = parse_data.ParsedData(
         offline=offline_df,
         online=online_df,
         processes=experiment_names,
     )
 
-    model = custom.Model(config=config, parsed_data=parsed_data, key=model_key)
-    preprocessor = custom.PreProcessor(config=config, parsed_data=parsed_data)
-    postprocessor = custom.PostProcessor(config=config, parsed_data=parsed_data)
-    rhs = custom.RHS()
+    with _timed("model/wrapper construction", val_idx):
+        model = custom.Model(config=config, parsed_data=parsed_data, key=model_key)
+        preprocessor = custom.PreProcessor(config=config, parsed_data=parsed_data)
+        postprocessor = custom.PostProcessor(config=config, parsed_data=parsed_data)
+        rhs = custom.RHS()
 
-    wrapper = HybridWrapper(
-        model=model,
-        preprocessor=preprocessor,
-        postprocessor=postprocessor,
-        ode_rhs=rhs,
-        all_ctrl_interps=control_splines,
-        per_process_args=custom.PerProcessArgs(config=config, parsed_data=parsed_data),
-        train_initial_states=config.training.train_initial_states,
-    )
+        wrapper = HybridWrapper(
+            model=model,
+            preprocessor=preprocessor,
+            postprocessor=postprocessor,
+            ode_rhs=rhs,
+            all_ctrl_interps=control_splines,
+            per_process_args=custom.PerProcessArgs(
+                config=config, parsed_data=parsed_data
+            ),
+            train_initial_states=config.training.train_initial_states,
+        )
 
     offline_df = offline_df.set_index("process")
     measured_data = tuple(
@@ -124,12 +147,13 @@ def _run_fold(fold_payload: dict) -> dict:
             optax.clip_by_global_norm(config.training.grad_norm_clip),
         )
 
-    trainer = train_utils.Trainer(
-        ODE_model=wrapper,
-        measured_data=measured_data,
-        optimizer=optimizer,
-        config=config,
-    )
+    with _timed("Trainer.__init__ (dataloader setup)", val_idx):
+        trainer = train_utils.Trainer(
+            ODE_model=wrapper,
+            measured_data=measured_data,
+            optimizer=optimizer,
+            config=config,
+        )
 
     print(f"[fold {val_idx:03d}] Starting training", flush=True)
     trainer.train()

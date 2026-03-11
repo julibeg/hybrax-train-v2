@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from etils import epath
 import pandas as pd
@@ -130,15 +130,15 @@ class Trainer:
             epoch_train_samples = 0
 
             # update the model for each batch in the training data loader
-            for batch_arr, batch_exp_indices in self.train_dataloader:
-                # update model and optimizer state
-                (
-                    self.ODE_model_params,
-                    self.opt_state,
-                    batch_mean_loss,
-                    _batch_loss_arr,
-                    grad_norm,
-                ) = make_step(
+            for batch_idx, (batch_arr, batch_exp_indices) in enumerate(
+                self.train_dataloader
+            ):
+                # time batch 0 of epoch 1 separately: it includes JIT compilation
+                compile_batch = first_epoch and batch_idx == 0
+                if compile_batch:
+                    batch_t0 = time.time()
+
+                result = make_step(
                     model_params=self.ODE_model_params,
                     model_static=self.ODE_model_static,
                     optimizer=self.optimizer,
@@ -147,6 +147,22 @@ class Trainer:
                     batch_exp_indices=batch_exp_indices,
                     max_steps=self.config.training.dfx_max_steps,
                 )
+
+                if compile_batch:
+                    jax.block_until_ready(result)
+                    batch_elapsed = time.time() - batch_t0
+                    print(
+                        f"[epoch 1, batch 0] compile+step: {batch_elapsed:.2f}s",
+                        flush=True,
+                    )
+
+                (
+                    self.ODE_model_params,
+                    self.opt_state,
+                    batch_mean_loss,
+                    _batch_loss_arr,
+                    grad_norm,
+                ) = result
                 epoch_train_loss += batch_mean_loss * len(batch_exp_indices)
                 epoch_train_samples += len(batch_exp_indices)
 

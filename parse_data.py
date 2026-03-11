@@ -565,7 +565,18 @@ def load_ctrl_linear_interps_from_hdf5(
             all_ys.append(ys_exp)
             all_jump_times_list.append(jump_times_exp)
 
-    max_grid_len = max(len(ts) for ts in all_ts)
+    grid_sizes = {name: len(ts) for name, ts in zip(exp_names, all_ts)}
+    max_grid_len = max(grid_sizes.values())
+    logging.info(
+        "ctrl grid sizes: %s | max_grid_len=%d",
+        ", ".join(f"{k}={v}" for k, v in sorted(grid_sizes.items())),
+        max_grid_len,
+    )
+    print(
+        f"[ctrl grids] max_grid_len={max_grid_len} | "
+        + " ".join(f"{k}={v}" for k, v in sorted(grid_sizes.items())),
+        flush=True,
+    )
     n_exp = len(exp_names)
     ts_padded = np.zeros((n_exp, max_grid_len))
     ys_padded = np.zeros((n_exp, max_grid_len, 3))
