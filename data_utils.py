@@ -223,13 +223,30 @@ def _pad_jump_ts(per_exp_jumps):
 # ===================================================================
 
 
-def _adaptive_refine(func, t_lo, t_hi, y_lo, y_hi, atol, depth, ts_out, ys_out):
-    """Recursive midpoint refinement helper for adaptive_grid.
+def _adaptive_refine(
+    func,
+    t_lo,
+    t_hi,
+    y_lo,
+    y_hi,
+    atol,
+    rtol,
+    scales_global,
+    scale_floor,
+    depth,
+    ts_out,
+    ys_out,
+):
+    """Recursive midpoint refinement with scale-robust error checking.
 
     Checks the linear-interpolation error at three interior probe points (1/3, 1/2, 2/3)
     to avoid being fooled by functions that happen to vanish at the midpoint while still
     deviating substantially elsewhere (e.g. sin over an even number of half-periods).
     The split always occurs at 1/2.
+
+    Error tolerance per trace i: |e_i| <= atol + rtol * scale_i,
+    where scale_i = max(|y_lo[i]|, |y_hi[i]|, |y_mid[i]|, |y_p1[i]|, |y_p2[i]|,
+        scales_global[i], scale_floor).
     """
     if depth == 0:
         return
@@ -243,20 +260,71 @@ def _adaptive_refine(func, t_lo, t_hi, y_lo, y_hi, atol, depth, ts_out, ys_out):
     y_p2_true = np.asarray(func(t_p2), dtype=float)
     y_p1_linear = (2.0 * y_lo + y_hi) / 3.0
     y_p2_linear = (y_lo + 2.0 * y_hi) / 3.0
-    max_err = max(
-        np.max(np.abs(y_mid_true - y_mid_linear)),
-        np.max(np.abs(y_p1_true - y_p1_linear)),
-        np.max(np.abs(y_p2_true - y_p2_linear)),
+
+    # Errors at each probe
+    e_mid = np.abs(y_mid_true - y_mid_linear)
+    e_p1 = np.abs(y_p1_true - y_p1_linear)
+    e_p2 = np.abs(y_p2_true - y_p2_linear)
+
+    # Determine for relative error; build 2D array of scale candidates (shape:
+    # (n_candidates, n_traces)) and take the maximum over the candidates (i.e. get
+    # one max per trace)
+    target_shape = np.atleast_1d(np.abs(y_lo)).shape
+    scale_candidates = np.stack(
+        [
+            np.broadcast_to(np.atleast_1d(np.abs(y_lo)), target_shape),
+            np.broadcast_to(np.atleast_1d(np.abs(y_hi)), target_shape),
+            np.broadcast_to(np.atleast_1d(np.abs(y_mid_true)), target_shape),
+            np.broadcast_to(np.atleast_1d(np.abs(y_p1_true)), target_shape),
+            np.broadcast_to(np.atleast_1d(np.abs(y_p2_true)), target_shape),
+            np.broadcast_to(np.atleast_1d(scales_global), target_shape),
+            np.broadcast_to(np.atleast_1d(scale_floor), target_shape),
+        ],
+        axis=0,
     )
-    if max_err <= atol:
+    scale = np.max(scale_candidates, axis=0)
+
+    # Per-trace tolerance: atol + rtol * scale
+    tol = atol + rtol * scale
+
+    # Refine if any trace exceeds its tolerance
+    max_err_ratio = max(
+        np.max(e_mid / tol),
+        np.max(e_p1 / tol),
+        np.max(e_p2 / tol),
+    )
+
+    if max_err_ratio <= 1.0:
         return
     _adaptive_refine(
-        func, t_lo, t_mid, y_lo, y_mid_true, atol, depth - 1, ts_out, ys_out
+        func,
+        t_lo,
+        t_mid,
+        y_lo,
+        y_mid_true,
+        atol,
+        rtol,
+        scales_global,
+        scale_floor,
+        depth - 1,
+        ts_out,
+        ys_out,
     )
     ts_out.append(t_mid)
     ys_out.append(y_mid_true)
     _adaptive_refine(
-        func, t_mid, t_hi, y_mid_true, y_hi, atol, depth - 1, ts_out, ys_out
+        func,
+        t_mid,
+        t_hi,
+        y_mid_true,
+        y_hi,
+        atol,
+        rtol,
+        scales_global,
+        scale_floor,
+        depth - 1,
+        ts_out,
+        ys_out,
     )
 
 
@@ -265,15 +333,19 @@ def adaptive_grid(
     t_lo: float,
     t_hi: float,
     atol: float = 1e-3,
+    rtol: float = 0.0,
+    scale_floor: float | None = None,
     max_depth: int = 12,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Build a 1-D adaptive grid approximating ``func(t)`` as piecewise-linear.
 
     Uses recursive midpoint refinement: each interval ``[a, b]`` is split at
-    its midpoint unless the maximum absolute component-wise error of the linear
-    interpolant at that midpoint is less than ``atol``.  Recursion stops after
-    ``max_depth`` splits, limiting the finest interval to
+    its midpoint unless the error of the linear interpolant is below tolerance.
+    Recursion stops after ``max_depth`` splits, limiting the finest interval to
     ``(t_hi - t_lo) / 2**max_depth``.
+
+    Error tolerance is scale-robust, supporting both absolute and relative criteria:
+    for each trace i, accept if |error_i| <= atol + rtol * scale_i.
 
     Parameters
     ----------
@@ -283,9 +355,13 @@ def adaptive_grid(
     t_lo, t_hi : float
         Domain bounds.  Both are always present in the returned ``ts``.
     atol : float
-        Maximum allowed absolute interpolation error per output component.
-        Analogous to the ``atol`` of an ODE solver: choose it to be
-        comfortably below the solver's own tolerance.
+        Absolute tolerance per output trace.
+    rtol : float
+        Relative tolerance factor. Error check: |e_i| <= atol + rtol * scale_i.
+        Default 0.0 (pure absolute tolerance).
+    scale_floor : float | None
+        Minimum scale used when rtol > 0. If None, defaults to atol / max(1.0, rtol)
+        to ensure relative check does not dominate tiny tolerances. Set to 0 for no floor.
     max_depth : int
         Maximum recursion depth. Guards against pathological functions.
         ``max_depth=12`` allows up to ``2**12 = 4096`` intervals.
@@ -299,9 +375,37 @@ def adaptive_grid(
     """
     y_lo = np.asarray(func(t_lo), dtype=float)
     y_hi = np.asarray(func(t_hi), dtype=float)
+
+    # Compute global characteristic scale per trace: use max of endpoint magnitudes and
+    # optionally midpoint
+    scales_global = np.maximum(np.abs(y_lo), np.abs(y_hi))
+    if rtol > 0 and y_lo.ndim > 0:
+        y_mid_scale = np.abs(np.asarray(func(0.5 * (t_lo + t_hi)), dtype=float))
+        scales_global = np.maximum(scales_global, y_mid_scale)
+
+    # Set scale floor if not provided
+    if scale_floor is None:
+        if rtol > 0:
+            scale_floor = atol / max(1.0, rtol)
+        else:
+            scale_floor = 0.0
+
     ts_out: list[float] = [t_lo]
     ys_out: list[np.ndarray] = [y_lo]
-    _adaptive_refine(func, t_lo, t_hi, y_lo, y_hi, atol, max_depth, ts_out, ys_out)
+    _adaptive_refine(
+        func,
+        t_lo,
+        t_hi,
+        y_lo,
+        y_hi,
+        atol,
+        rtol,
+        scales_global,
+        float(scale_floor),
+        max_depth,
+        ts_out,
+        ys_out,
+    )
     ts_out.append(t_hi)
     ys_out.append(y_hi)
     return np.array(ts_out), np.array(ys_out)
