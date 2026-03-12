@@ -13,7 +13,10 @@ import pandas as pd
 import scipy.interpolate as si
 
 import data_utils as du
-
+from splines_store.store import (
+    SharedBreakPowerBasisStore,
+    _load_experiments_and_jumps_from_hdf5,
+)
 
 N_INTERMEDIATE_POINTS = 200
 SPLINE_KWARGS = {
@@ -293,20 +296,20 @@ def extract_raw_df(
     """
     if col_names is None:
         col_names = h5_var_names
-    with h5py.File(str(path), 'r') as h5:
-        exps_grp = h5['experiments']
+    with h5py.File(str(path), "r") as h5:
+        exps_grp = h5["experiments"]
         dfs = []
         for exp_name in exp_names:
             var_dfs = []
             for h5_name, col_name in zip(h5_var_names, col_names):
-                t = exps_grp[exp_name]['raw'][h5_name]['time'][()].astype(np.float64)
-                v = exps_grp[exp_name]['raw'][h5_name]['value'][()].astype(np.float64)
-                var_dfs.append(pd.DataFrame({'t': t, col_name: v}))
+                t = exps_grp[exp_name]["raw"][h5_name]["time"][()].astype(np.float64)
+                v = exps_grp[exp_name]["raw"][h5_name]["value"][()].astype(np.float64)
+                var_dfs.append(pd.DataFrame({"t": t, col_name: v}))
             merged = var_dfs[0]
             for df in var_dfs[1:]:
-                merged = merged.merge(df, on='t', how='outer')
-            merged = merged.sort_values('t')
-            merged['process'] = exp_name
+                merged = merged.merge(df, on="t", how="outer")
+            merged = merged.sort_values("t")
+            merged["process"] = exp_name
             dfs.append(merged)
     return pd.concat(dfs, ignore_index=True)
 
@@ -316,20 +319,20 @@ def load_state_splines_from_hdf5(
     state_var_names: tuple[str, ...],
 ) -> du.StateSplineStore:
     """Load StateSplineStore from processed-v1.h5 format."""
-    with h5py.File(str(path), 'r') as h5:
-        exps_grp = h5['experiments']
+    with h5py.File(str(path), "r") as h5:
+        exps_grp = h5["experiments"]
         exp_names = sorted(exps_grp.keys())
         experiments = []
         for exp_name in exp_names:
-            var_grp_exp = exps_grp[exp_name]['interpolation']
+            var_grp_exp = exps_grp[exp_name]["interpolation"]
             exp_traces = []
             for var in state_var_names:
                 var_grp = var_grp_exp[var]
-                k = int(var_grp.attrs['k'])
+                k = int(var_grp.attrs["k"])
                 segs = [
                     (
-                        var_grp[s]['knots'][()].astype(np.float64),
-                        var_grp[s]['coeffs'][()].astype(np.float64),
+                        var_grp[s]["knots"][()].astype(np.float64),
+                        var_grp[s]["coeffs"][()].astype(np.float64),
                         k,
                     )
                     for s in sorted(var_grp.keys())
@@ -346,25 +349,27 @@ def load_state_splines_from_hdf5(
 def load_ctrl_bsplines_from_hdf5(
     path: epath.Path | str,
     g_cf_per_exp: dict[str, float],
-    ctrl_var_names: tuple[str, ...] = ('BF', 'CF', 'T', 'V'),
+    ctrl_var_names: tuple[str, ...] = ("BF", "CF", "T", "V"),
 ) -> du.AllCtrlBSpline:
     """Load AllCtrlBSpline from processed-v1.h5 format."""
-    with h5py.File(str(path), 'r') as h5:
-        exps_grp = h5['experiments']
+    with h5py.File(str(path), "r") as h5:
+        exps_grp = h5["experiments"]
         exp_names = sorted(exps_grp.keys())
         experiments = []
         ref_jumps = []
         for exp_name in exp_names:
             exp_grp = exps_grp[exp_name]
-            v_jumps = exp_grp['detected_jumps']['V']['time'][()].astype(np.float64).tolist()
+            v_jumps = (
+                exp_grp["detected_jumps"]["V"]["time"][()].astype(np.float64).tolist()
+            )
             exp_traces = []
             for var in ctrl_var_names:
-                var_grp = exp_grp['interpolation'][var]
-                k = int(var_grp.attrs['k'])
+                var_grp = exp_grp["interpolation"][var]
+                k = int(var_grp.attrs["k"])
                 segs = [
                     (
-                        var_grp[s]['knots'][()].astype(np.float64),
-                        var_grp[s]['coeffs'][()].astype(np.float64),
+                        var_grp[s]["knots"][()].astype(np.float64),
+                        var_grp[s]["coeffs"][()].astype(np.float64),
                         k,
                     )
                     for s in sorted(var_grp.keys())
@@ -619,11 +624,6 @@ def load_ctrl_splines_from_hdf5(
     Jump discontinuities in the controls are represented as piece boundaries
     in the shared break grid (via `merge_segments_power_with_jumps`).
     """
-    from splines_store.store import (
-        SharedBreakPowerBasisStore,
-        _load_experiments_and_jumps_from_hdf5,
-    )
-
     store = SharedBreakPowerBasisStore.from_hdf5(str(path))
 
     # Collect per-experiment jump times (union across all traces) for the ODE
