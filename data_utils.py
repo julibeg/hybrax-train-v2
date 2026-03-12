@@ -538,6 +538,124 @@ class AllCtrlLinearInterp(eqx.Module):
 
 
 # ===================================================================
+# Power-basis spline control classes
+# ===================================================================
+
+
+class CtrlSplineStore(eqx.Module):
+    """Per-experiment power-basis spline control evaluator.
+
+    Holds one experiment's break grid and coefficients sliced from an
+    `AllCtrlSplineStore`.  Derives [D, Cf_norm, T] on the fly at each ODE
+    evaluation using a single searchsorted over the shared break grid:
+
+        D       = (dBF/dt + dCF/dt) / V(t)
+        Cf_norm = dCF/dt * g_cf / V(t)
+        T       = T(t)
+    """
+
+    breaks: Float[Array, " break_stride"]
+    coeffs: Float[Array, "n_traces piece_stride 4"]
+    g_cf: Float[Array, ""]
+    piece_stride: int = eqx.field(static=True)
+    bf_idx: int = eqx.field(static=True)
+    cf_idx: int = eqx.field(static=True)
+    t_idx: int = eqx.field(static=True)
+    v_idx: int = eqx.field(static=True)
+
+    def evaluate(self, t, return_deriv: bool = False):
+        """Evaluate [D, Cf_norm, T] at time t.
+
+        A single `searchsorted` is performed over the shared break grid and all
+        traces are evaluated in one vectorised Horner pass.
+
+        Parameters
+        ----------
+        t :
+            Query time (scalar).
+        return_deriv :
+            When `True`, also return the first derivatives of all raw spline
+            traces as a second return value.
+
+        Returns
+        -------
+        control_vals : Array[3]
+            Derived control variables [D, Cf_norm, T].
+        raw_derivs : Array[n_traces], only when `return_deriv=True`
+            First derivatives dTrace/dt for every trace in the store.
+        """
+        i = jnp.searchsorted(self.breaks, t, side="left") - 1
+        i = jnp.clip(i, 0, self.piece_stride - 1)
+        frac = t - self.breaks[i]
+
+        a = self.coeffs[:, i, 0]
+        b = self.coeffs[:, i, 1]
+        c = self.coeffs[:, i, 2]
+        d = self.coeffs[:, i, 3]
+
+        vals = a + frac * (b + frac * (c + frac * d))
+        derivs = b + frac * (2.0 * c + frac * (3.0 * d))
+
+        BF_d = derivs[self.bf_idx]
+        CF_d = derivs[self.cf_idx]
+        T_val = vals[self.t_idx]
+        V_val = vals[self.v_idx]
+
+        D = (CF_d + BF_d) / V_val
+        Cf_norm = CF_d * self.g_cf / V_val
+        control_vals = jnp.array([D, Cf_norm, T_val])
+
+        if return_deriv:
+            return control_vals, derivs
+        return control_vals
+
+
+class AllCtrlSplineStore(eqx.Module):
+    """All-experiment power-basis spline control store.
+
+    Wraps the padded arrays from `SharedBreakPowerBasisStore` and exposes the
+    same interface as `AllCtrlLinearInterp`:
+
+        get_controls(exp_idx) -> CtrlSplineStore
+        get_jump_ts(exp_idx)  -> Array[max_jumps]
+        get_exp_index(name)   -> int
+    """
+
+    breaks: Float[Array, "n_exp break_stride"]
+    coeffs: Float[Array, "n_exp n_traces piece_stride 4"]
+    jump_ts: Float[Array, "n_exp max_jumps"]
+    g_cf: Float[Array, " n_exp"]
+    experiment_names: tuple[str, ...] = eqx.field(static=True)
+    trace_names: tuple[str, ...] = eqx.field(static=True)
+    piece_stride: int = eqx.field(static=True)
+    bf_idx: int = eqx.field(static=True)
+    cf_idx: int = eqx.field(static=True)
+    t_idx: int = eqx.field(static=True)
+    v_idx: int = eqx.field(static=True)
+
+    def get_controls(self, exp_idx) -> CtrlSplineStore:
+        return CtrlSplineStore(
+            breaks=self.breaks[exp_idx],
+            coeffs=self.coeffs[exp_idx],
+            g_cf=self.g_cf[exp_idx],
+            piece_stride=self.piece_stride,
+            bf_idx=self.bf_idx,
+            cf_idx=self.cf_idx,
+            t_idx=self.t_idx,
+            v_idx=self.v_idx,
+        )
+
+    def get_jump_ts(self, exp_idx) -> Float[Array, " max_jumps"]:
+        return self.jump_ts[exp_idx]
+
+    def get_exp_index(self, exp_name: str) -> int:
+        return self.experiment_names.index(exp_name)
+
+    def __len__(self) -> int:
+        return len(self.experiment_names)
+
+
+# ===================================================================
 # State variable spline store
 # ===================================================================
 

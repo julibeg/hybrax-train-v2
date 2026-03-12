@@ -81,11 +81,10 @@ def _run_fold(fold_payload: dict) -> dict:
 
     key, model_key = jax.random.split(key)
 
-    with _timed("load_ctrl_linear_interps_from_hdf5", val_idx):
-        control_splines = parse_data.load_ctrl_linear_interps_from_hdf5(
+    with _timed("load_ctrl_splines_from_hdf5", val_idx):
+        control_splines = parse_data.load_ctrl_splines_from_hdf5(
             config.paths.ctrl_splines_path,
             g_cf_per_exp=config.custom["g_cf_per_exp"],
-            atol=0.1,
         )
     experiment_names = list(control_splines.experiment_names)
 
@@ -189,7 +188,7 @@ def main() -> None:
 
     config = load_config(args.config_path)
 
-    ctrl_splines = parse_data.load_ctrl_linear_interps_from_hdf5(
+    ctrl_splines = parse_data.load_ctrl_splines_from_hdf5(
         config.paths.ctrl_splines_path, g_cf_per_exp=config.custom["g_cf_per_exp"]
     )
     experiment_names = list(ctrl_splines.experiment_names)

@@ -23,7 +23,7 @@ class HybridWrapper(eqx.Module):
     preprocessor: PreProcessor
     postprocessor: PostProcessor
     rhs: RHS
-    all_ctrl_interps: du.AllCtrlLinearInterp
+    all_ctrl_interps: du.AllCtrlSplineStore
     per_process_args: PerProcessArgs
     train_initial_states: bool = eqx.field(static=True)
 
@@ -34,7 +34,7 @@ class HybridWrapper(eqx.Module):
         model: Model,
         postprocessor: PostProcessor,
         ode_rhs: RHS,
-        all_ctrl_interps: du.AllCtrlLinearInterp,
+        all_ctrl_interps: du.AllCtrlSplineStore,
         per_process_args: PerProcessArgs,
         train_initial_states: bool,
     ):
@@ -125,7 +125,7 @@ class HybridWrapper(eqx.Module):
         self,
         t: float,
         y: tuple[Float[Array, " state_vars_size"], PyTree],
-        args: tuple[du.CtrlLinearInterp, Array],
+        args: tuple[du.CtrlSplineStore, Array],
         save: bool = False,
         save_state_vars_only: bool = False,
     ):

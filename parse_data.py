@@ -602,6 +602,77 @@ def load_ctrl_linear_interps_from_hdf5(
     )
 
 
+def load_ctrl_splines_from_hdf5(
+    path,
+    g_cf_per_exp: dict[str, float],
+) -> du.AllCtrlSplineStore:
+    """Load AllCtrlSplineStore from a SharedBreakPowerBasisStore HDF5 file.
+
+    Derives [D, Cf_norm, T] on the fly at ODE solve time using power-basis
+    cubic splines.  No pre-evaluated adaptive grid is needed — the spline
+    representation is exact up to floating-point precision.
+
+        D       = (dBF/dt + dCF/dt) / V(t)
+        Cf_norm = dCF/dt * g_cf / V(t)
+        T       = T(t)
+
+    Jump discontinuities in the controls are represented as piece boundaries
+    in the shared break grid (via `merge_segments_power_with_jumps`).
+    """
+    from splines_store.store import (
+        SharedBreakPowerBasisStore,
+        _load_experiments_and_jumps_from_hdf5,
+    )
+
+    store = SharedBreakPowerBasisStore.from_hdf5(str(path))
+
+    # Collect per-experiment jump times (union across all traces) for the ODE
+    # step-size controller.
+    _, all_jumps, _, _ = _load_experiments_and_jumps_from_hdf5(str(path))
+    per_exp_jump_times = []
+    for exp_jumps in all_jumps:
+        times: set[float] = set()
+        for trace_jumps in exp_jumps:
+            times.update(float(x) for x in trace_jumps)
+        per_exp_jump_times.append(sorted(times))
+    jump_ts = du._pad_jump_ts(per_exp_jump_times)
+
+    g_cf = jnp.array([g_cf_per_exp[name] for name in store.exp_names])
+
+    trace_names = tuple(store.trace_names)
+    required = ("BF", "CF", "T", "V")
+    for name in required:
+        if name not in trace_names:
+            raise ValueError(
+                f"Required trace '{name}' not found in store traces {trace_names}"
+            )
+    bf_idx = trace_names.index("BF")
+    cf_idx = trace_names.index("CF")
+    t_idx = trace_names.index("T")
+    v_idx = trace_names.index("V")
+
+    print(
+        f"[ctrl spline store] n_exp={store.n_experiments} n_traces={store.n_traces} "
+        f"break_stride={store.break_stride} piece_stride={store.piece_stride} | "
+        f"trace indices: BF={bf_idx} CF={cf_idx} T={t_idx} V={v_idx}",
+        flush=True,
+    )
+
+    return du.AllCtrlSplineStore(
+        breaks=store.breaks,
+        coeffs=store.coeffs,
+        jump_ts=jump_ts,
+        g_cf=g_cf,
+        experiment_names=tuple(store.exp_names),
+        trace_names=trace_names,
+        piece_stride=store.piece_stride,
+        bf_idx=bf_idx,
+        cf_idx=cf_idx,
+        t_idx=t_idx,
+        v_idx=v_idx,
+    )
+
+
 def plot_splines(data: ParsedData, path: epath.Path):
     procs = list(data.splines.keys())
     n_processes = len(procs)
