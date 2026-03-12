@@ -20,43 +20,29 @@ jax.config.update("jax_enable_x64", True)
 import jax.numpy as jnp  # noqa: E402
 
 import parse_data  # noqa: E402
+from config import AugmentationConfig, load_config  # noqa: E402
 
-
-N_TRACES_PER_EXP = 200
-N_TIME_POINTS_PER_TRACE = 100
-P_TRUNCATED_SAMPLE = 0.5
-TRUNCATE_END_ONLY = False
-MIN_WINDOW_FRACTION = 0.3
-CLIP_AT_ZERO = True
-MAX_CPUS = os.cpu_count() // 2
-# H5 variable names for state splines; order must match VAR_NAMES
-STATE_H5_VAR_NAMES = ("G", "X", "P")
-# output column names for the offline DataFrame and augmented data
-VAR_NAMES = ["S", "X", "P"]
-# scale factors for noise std per variable [S, X, P] (scale up S because most
-# measurements are near zero and have very low absolute std)
-ERR_STD_SCALE_FACTORS = np.array([1.5, 1.0, 1.0], dtype=float)
-# "additive" or "multiplicative" (log-normal)
-NOISE_MODEL = ["add", "mult"][1]
 
 # globals initialized in worker processes
 G_STATE_STORE = None
 G_ERR_STDS = None
 G_T_END_BY_PROC = None
 G_PROC_NAMES = None
+G_AUG_CFG: AugmentationConfig | None = None
 
 
-def get_err_stds(state_store, proc_names, offline_df):
-    # get std between the splines and the measured data
-    squared_diffs = [list() for _ in range(len(VAR_NAMES))]
+def get_err_stds(state_store, proc_names, offline_df, aug_cfg: AugmentationConfig):
+    """Compute per-variable residual std between splines and measured data."""
+    var_names = aug_cfg.var_names
+    squared_diffs = [list() for _ in range(len(var_names))]
     for proc_idx, proc_name in enumerate(proc_names):
         df = offline_df.query(f"process == '{proc_name}'")
-        for j, var in enumerate(VAR_NAMES):
+        for j, var in enumerate(var_names):
             ts = jnp.array(df["t"].values)
             pred = np.array(state_store.eval_many(proc_idx, j, ts))
             measured = df[var].values.copy()
-            # for glycine we often have a lot of zeros, so we need to mask them out
-            measured[measured == 0] = np.nan
+            if aug_cfg.mask_zero_measurements:
+                measured[measured == 0] = np.nan
             squared_diffs[j].append((pred - measured) ** 2)
 
     squared_diffs = np.stack(tuple(map(np.concatenate, squared_diffs))).T
@@ -96,20 +82,19 @@ def sample_uniform_window_over_min_length(key, total_time, min_length):
     return t_start, t_end, length
 
 
-def _init_worker(state_store, err_stds, t_end_by_exp, proc_names):
-    """
-    Initialize worker process state.
-    """
-    global G_STATE_STORE, G_ERR_STDS, G_T_END_BY_PROC, G_PROC_NAMES
+def _init_worker(state_store, err_stds, t_end_by_exp, proc_names, aug_cfg):
+    """Initialize worker process state."""
+    global G_STATE_STORE, G_ERR_STDS, G_T_END_BY_PROC, G_PROC_NAMES, G_AUG_CFG
     G_STATE_STORE = state_store
     G_ERR_STDS = err_stds
     G_T_END_BY_PROC = t_end_by_exp
     G_PROC_NAMES = proc_names
+    G_AUG_CFG = aug_cfg
 
 
 def simulate_experiment_traces(exp_name, key):
     """
-    Simulate `N_TRACES_PER_EXP` traces for a single experiment.
+    Simulate traces for a single experiment according to the augmentation config.
 
     Args:
         exp_name: name of the experiment to simulate.
@@ -117,16 +102,19 @@ def simulate_experiment_traces(exp_name, key):
 
     Returns:
         (exp_name, per_exp_sim) where per_exp_sim has shape
-        (N_TRACES_PER_EXP, N_TIME_POINTS_PER_TRACE, 1 + len(VAR_NAMES)). First column
-        is time, followed by variables in VAR_NAMES order.
+        (n_traces_per_exp, n_time_points_per_trace, 1 + n_vars). First column is
+        time, followed by variables in var_names order.
     """
+    cfg = G_AUG_CFG
+    var_names = cfg.var_names
+    n_traces = cfg.n_traces_per_exp
+    n_pts = cfg.n_time_points_per_trace
 
-    # use globals set by _init_worker
     t_end_total = float(G_T_END_BY_PROC[exp_name])
     exp_idx = G_PROC_NAMES.index(exp_name)
 
     per_exp_sim = []
-    for _ in range(N_TRACES_PER_EXP):
+    for _ in range(n_traces):
         simulated_traces = []
         choice_key, window_key, ts_key, noise_key, key = jax.random.split(key, 5)
 
@@ -134,13 +122,13 @@ def simulate_experiment_traces(exp_name, key):
         t_end = t_end_total
 
         # maybe sample a truncated window while keeping the number of points fixed
-        if P_TRUNCATED_SAMPLE == 0.0:
+        if cfg.p_truncated_sample == 0.0:
             do_trunc = False
         else:
-            do_trunc = bool(jax.random.bernoulli(choice_key, p=P_TRUNCATED_SAMPLE))
+            do_trunc = bool(jax.random.bernoulli(choice_key, p=cfg.p_truncated_sample))
         if do_trunc:
-            min_len = MIN_WINDOW_FRACTION * t_end
-            if TRUNCATE_END_ONLY:
+            min_len = cfg.min_window_fraction * t_end
+            if cfg.truncate_end_only:
                 # all truncated samples start at 0 and end at a random time
                 t_start = 0
                 t_end = jax.random.uniform(window_key, (), minval=min_len, maxval=t_end)
@@ -151,25 +139,22 @@ def simulate_experiment_traces(exp_name, key):
                     window_key, t_end, min_len
                 )
 
-        ts = jax.random.uniform(
-            ts_key, N_TIME_POINTS_PER_TRACE, minval=t_start, maxval=t_end
-        ).sort()
+        ts = jax.random.uniform(ts_key, n_pts, minval=t_start, maxval=t_end).sort()
 
         simulated_traces.append(ts)
-        var_noise_keys = jax.random.split(noise_key, len(VAR_NAMES))
-        for j, var in enumerate(VAR_NAMES):
+        var_noise_keys = jax.random.split(noise_key, len(var_names))
+        for j in range(len(var_names)):
             base_values = G_STATE_STORE.eval_many(exp_idx, j, jnp.array(ts))
 
-            if NOISE_MODEL == "add":
+            if cfg.noise_model == "add":
                 # add gaussian noise with absolute std from residuals
                 noise_level = (
-                    jax.random.normal(var_noise_keys[j], N_TIME_POINTS_PER_TRACE)
-                    * G_ERR_STDS[j]
+                    jax.random.normal(var_noise_keys[j], n_pts) * G_ERR_STDS[j]
                 )
                 values = base_values + noise_level
-            elif NOISE_MODEL == "mult":
+            elif cfg.noise_model == "mult":
                 # derive relative std from absolute std by normalizing with a robust
-                # scale use mean of positive base values to avoid division by ~0
+                # scale; use mean of positive base values to avoid division by ~0
                 positive_mask = base_values > 0
                 positive_mean = jnp.where(
                     jnp.any(positive_mask),
@@ -184,14 +169,14 @@ def simulate_experiment_traces(exp_name, key):
                 # choose mean of log to keep E[factor] = 1
                 log_mean = -0.5 * sigma * sigma
                 # sample equivalent to lognormal by exponentiating a normal draw
-                z = jax.random.normal(var_noise_keys[j], (N_TIME_POINTS_PER_TRACE,))
+                z = jax.random.normal(var_noise_keys[j], (n_pts,))
                 factors = jnp.exp(log_mean + sigma * z)
                 values = base_values * factors
             else:
-                raise ValueError(f"unknown NOISE_MODEL '{NOISE_MODEL}'")
+                raise ValueError(f"unknown noise_model '{cfg.noise_model}'")
 
             # clip at 0 if requested
-            if CLIP_AT_ZERO:
+            if cfg.clip_at_zero:
                 values = jnp.clip(values, 0, None)
             simulated_traces.append(values)
         per_exp_sim.append(jnp.stack(simulated_traces).T)
@@ -311,63 +296,56 @@ if __name__ == "__main__":
         description="augment/simulate traces from processed spline data"
     )
     parser.add_argument(
-        "input_file",
+        "--config",
+        "-c",
         type=epath.Path,
-        help="path to processed-v1.h5",
-    )
-    parser.add_argument(
-        "-o",
-        "--outdir",
-        type=epath.Path,
-        default=epath.Path("augmented-data"),
-        help="output directory root (default: 'augmented-data')",
+        required=True,
+        help="path to config.json",
     )
     args = parser.parse_args()
 
-    state_store = parse_data.load_state_splines_from_hdf5(
-        args.input_file, STATE_H5_VAR_NAMES
-    )
+    cfg = load_config(args.config)
+    if cfg.augmentation is None:
+        raise ValueError(
+            "config.json is missing the 'augmentation' section; "
+            "add it before running this script"
+        )
+    aug_cfg = cfg.augmentation
+    state_h5_var_names = tuple(aug_cfg.state_h5_var_names)
+    var_names = aug_cfg.var_names
+    max_cpus = aug_cfg.max_cpus if aug_cfg.max_cpus is not None else os.cpu_count() // 2
+
+    input_file = cfg.paths.parsed_data_path
+    output_file = epath.Path(cfg.paths.augmented_data_path)
+
+    state_store = parse_data.load_state_splines_from_hdf5(input_file, state_h5_var_names)
     exp_names = list(state_store.experiment_names)
 
     offline_df = parse_data.extract_raw_df(
-        args.input_file, exp_names, STATE_H5_VAR_NAMES, tuple(VAR_NAMES)
+        input_file, exp_names, state_h5_var_names, tuple(var_names)
     )
 
-    with h5py.File(str(args.input_file), "r") as h5:
+    with h5py.File(str(input_file), "r") as h5:
         t_end_by_exp = {
             exp_name: float(h5["experiments"][exp_name].attrs["range_end"])
             for exp_name in exp_names
         }
 
-    orig_err_stds = get_err_stds(state_store, exp_names, offline_df)
-    scaled_err_stds = orig_err_stds * ERR_STD_SCALE_FACTORS
+    orig_err_stds = get_err_stds(state_store, exp_names, offline_df, aug_cfg)
+    scale_factors = np.array(aug_cfg.err_std_scale_factors, dtype=float)
+    scaled_err_stds = orig_err_stds * scale_factors
 
-    # create directory if it doesn't exist
-    out_dir = args.outdir / (
-        "_".join(
-            [
-                f"{N_TRACES_PER_EXP}-traces",
-                f"{N_TIME_POINTS_PER_TRACE}-points",
-                f"{P_TRUNCATED_SAMPLE}-trunc",
-                "end-only" if TRUNCATE_END_ONLY else "full",
-                f"{MIN_WINDOW_FRACTION}-minlen",
-                f"{NOISE_MODEL}-noise",
-                "clip" if CLIP_AT_ZERO else "noclip",
-            ]
-        )
-    )
-    out_dir.mkdir(parents=True, exist_ok=True)
-    hdf5_path = out_dir / "data.h5"
-    plot_path = out_dir / "plot.png"
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+    plot_path = output_file.parent / "plot.png"
 
     # parallel simulate per experiment using spawn start method (jax-safe)
     keys = jax.random.split(jax.random.PRNGKey(0), len(exp_names))
 
     ctx = mp.get_context("spawn")
     with ctx.Pool(
-        processes=min(MAX_CPUS, len(exp_names)),
+        processes=min(max_cpus, len(exp_names)),
         initializer=_init_worker,
-        initargs=(state_store, scaled_err_stds, t_end_by_exp, exp_names),
+        initargs=(state_store, scaled_err_stds, t_end_by_exp, exp_names, aug_cfg),
     ) as pool:
         results = pool.starmap(simulate_experiment_traces, zip(exp_names, keys))
 
@@ -376,8 +354,8 @@ if __name__ == "__main__":
     results = dict(results)
 
     # write simulated traces for plotting/inspection
-    with h5py.File(hdf5_path, "w") as h5f:
-        h5f.attrs["var_names"] = VAR_NAMES
+    with h5py.File(str(output_file), "w") as h5f:
+        h5f.attrs["var_names"] = var_names
         # also store exp names so that we can read them in original order
         h5f.attrs["proc_names"] = exp_names
         for exp_name in exp_names:
@@ -390,7 +368,7 @@ if __name__ == "__main__":
             print(f"Added {exp_name} to h5 file")
 
     fig_sim, axes_sim = plot_splines_with_err_std_and_augmented(
-        offline_df, state_store, exp_names, orig_err_stds, VAR_NAMES, hdf5_path
+        offline_df, state_store, exp_names, orig_err_stds, var_names, str(output_file)
     )
     fig_sim.savefig(str(plot_path), dpi=200, bbox_inches="tight")
     print(f"Saved plot to '{plot_path}'")

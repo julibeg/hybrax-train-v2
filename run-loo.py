@@ -187,6 +187,17 @@ def main() -> None:
     args = parse_args()
 
     config = load_config(args.config_path)
+    if not config.paths.augmented_data_path.exists():
+        raise FileNotFoundError(
+            "augmented_data_path does not exist: "
+            f"{config.paths.augmented_data_path}. "
+            "Run augment-data.py first or update config.json."
+        )
+    if not config.paths.augmented_data_path.is_file():
+        raise ValueError(
+            "augmented_data_path is not a file: "
+            f"{config.paths.augmented_data_path}"
+        )
 
     ctrl_splines = parse_data.load_ctrl_splines_from_hdf5(
         config.paths.ctrl_splines_path, g_cf_per_exp=config.custom["g_cf_per_exp"]

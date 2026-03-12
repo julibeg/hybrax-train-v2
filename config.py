@@ -60,10 +60,8 @@ class PathsConfig(BaseModel):
         default=None,
         description="path to preprocessed control splines HDF5 (processed-v1.h5)",
     )
-    # file that must exist
-    augmented_data_path: Annotated[
-        epath.Path, BeforeValidator(path_validator(name="augmented data", is_dir=False))
-    ] = Field(
+    # output file path (may not exist yet when running augment-data.py)
+    augmented_data_path: epath.Path = Field(
         ...,
         description="path to augmented data HDF5 file",
     )
@@ -194,6 +192,110 @@ class RuntimeConfig(BaseModel):
     )
 
 
+class AugmentationConfig(BaseModel):
+    """Configuration for the data augmentation script (augment-data.py)."""
+
+    state_h5_var_names: list[str] = Field(
+        ...,
+        description=(
+            "H5 dataset names of the state variable splines in the input file "
+            "(one entry per variable, must match the H5 structure)"
+        ),
+    )
+    var_names: list[str] = Field(
+        ...,
+        description=(
+            "output column names written to the augmented HDF5 "
+            "(must be the same length as state_h5_var_names)"
+        ),
+    )
+    err_std_scale_factors: list[float] = Field(
+        default_factory=lambda: [1.0],
+        description=(
+            "multiplicative scale factors applied to the per-variable residual std "
+            "before adding noise (one float per variable; use >1 to inflate noise)"
+        ),
+    )
+    noise_model: Literal["add", "mult"] = Field(
+        default="mult",
+        description=(
+            "'add' for additive Gaussian noise, "
+            "'mult' for log-normal (multiplicative) noise"
+        ),
+    )
+    n_traces_per_exp: int = Field(
+        default=200,
+        description="number of simulated traces generated per experiment",
+        gt=0,
+    )
+    n_time_points_per_trace: int = Field(
+        default=100,
+        description="number of randomly sampled time points per trace",
+        gt=0,
+    )
+    p_truncated_sample: float = Field(
+        default=0.5,
+        description="probability that a sampled trace covers only a sub-window of the experiment",
+        ge=0.0,
+        le=1.0,
+    )
+    truncate_end_only: bool = Field(
+        default=False,
+        description=(
+            "if True, truncated traces always start at t=0 and end at a random time; "
+            "if False, both start and end are randomised"
+        ),
+    )
+    min_window_fraction: float = Field(
+        default=0.3,
+        description="minimum window length expressed as a fraction of total experiment duration",
+        gt=0.0,
+        le=1.0,
+    )
+    clip_at_zero: bool = Field(
+        default=True,
+        description="if True, simulated values are clipped at 0",
+    )
+    max_cpus: int | None = Field(
+        default=None,
+        description=(
+            "maximum number of worker processes for parallel simulation "
+            "(None defaults to half of the available logical CPUs)"
+        ),
+    )
+    mask_zero_measurements: bool = Field(
+        default=False,
+        description=(
+            "if True, measurements equal to exactly 0 are excluded from the "
+            "residual-std estimation (useful when zeros indicate missing data)"
+        ),
+    )
+
+    @field_validator("var_names")
+    @classmethod
+    def validate_var_names_length(cls, v: list[str], info) -> list[str]:
+        """Ensure var_names has the same length as state_h5_var_names."""
+        state_names = info.data.get("state_h5_var_names")
+        if state_names is not None and len(v) != len(state_names):
+            raise ValueError(
+                f"var_names length ({len(v)}) must match "
+                f"state_h5_var_names length ({len(state_names)})"
+            )
+        return v
+
+    @field_validator("err_std_scale_factors")
+    @classmethod
+    def validate_scale_factors_length(cls, v: list[float], info) -> list[float]:
+        """If provided (non-default), ensure length matches state_h5_var_names."""
+        state_names = info.data.get("state_h5_var_names")
+        if state_names is not None and len(v) != len(state_names):
+            raise ValueError(
+                f"err_std_scale_factors length ({len(v)}) must match "
+                f"state_h5_var_names length ({len(state_names)})"
+            )
+        return v
+
+
 class Config(BaseModel):
     """Top-level config combining all categories."""
 
@@ -203,6 +305,10 @@ class Config(BaseModel):
     training: TrainingConfig = Field(default_factory=TrainingConfig)
     metadata: MetadataConfig
     runtime: RuntimeConfig = Field(default_factory=RuntimeConfig)
+    augmentation: AugmentationConfig | None = Field(
+        default=None,
+        description="settings for the data augmentation script (augment-data.py)",
+    )
     custom: dict = Field(
         default_factory=dict,
         description=(

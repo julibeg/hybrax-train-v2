@@ -42,6 +42,20 @@
         "jax_cache_dir": "~/tmp/jax_cache",
         "enable_f64": false
     },
+    "augmentation": {
+        "state_h5_var_names": ["G", "X", "P"],
+        "var_names": ["S", "X", "P"],
+        "err_std_scale_factors": [1.5, 1.0, 1.0],
+        "noise_model": "mult",
+        "n_traces_per_exp": 200,
+        "n_time_points_per_trace": 100,
+        "p_truncated_sample": 0.5,
+        "truncate_end_only": false,
+        "min_window_fraction": 0.3,
+        "clip_at_zero": true,
+        "max_cpus": null,
+        "mask_zero_measurements": true
+    },
     "custom": {
         "model_type": "LSTM",
         "hidden_sizes": [
