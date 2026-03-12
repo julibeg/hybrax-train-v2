@@ -11,9 +11,13 @@ import equinox as eqx
 class BaseModel(eqx.Module, ABC):
     """Abstract interface for models used inside the hybrid ODE.
 
-    A model consumes current time, core states `(S, X, P)`, control inputs
-    `(D, Cf_norm, T)`, and an internal dynamic state, and produces
-    `(qs, ratios, new_state)`.
+    A model consumes
+        - current time
+        - state
+            - ODE state variables (e.g. S, X, P)
+            - internal model state (used for RNNs, `None` for stateless models)
+        - control inputs (e.g. D, T)
+    and produces `(qs, ratios, new_state)`.
     """
 
     def zero_state(self) -> PyTree:
